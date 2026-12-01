@@ -390,6 +390,7 @@ func (m *Mirror) Read(local fiber.Handler) fiber.Handler {
 					"error": "the registry mirror is behind and the central registry did not answer",
 				})
 			}
+			m.log.Debug().Str("path", c.Path()).Int("status", fw.status).Msg("Stale mirror: read answered by the upstream")
 			return m.send(c, fw)
 		}
 
@@ -406,6 +407,9 @@ func (m *Mirror) Read(local fiber.Handler) fiber.Handler {
 		fw, err := m.forward(c)
 		if err != nil || fw.status >= 500 {
 			return nil
+		}
+		if fw.status != fiber.StatusNotFound {
+			m.log.Debug().Str("path", c.Path()).Int("status", fw.status).Msg("Read of a DID this mirror does not hold yet answered by the upstream")
 		}
 		return m.send(c, fw)
 	}
