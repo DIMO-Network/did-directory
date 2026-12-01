@@ -29,6 +29,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -74,7 +75,8 @@ type Options struct {
 	MaxLag time.Duration
 	// MaxOps is MAX_OPERATIONS_PER_DID. Set it to the central registry's.
 	MaxOps int
-	// Client fetches from the upstream. Defaults to a 10 s timeout client.
+	// Client fetches from the upstream. Defaults to a 10 s timeout client
+	// that does not follow redirects.
 	Client *http.Client
 	// Now is the clock. Defaults to time.Now.
 	Now func() time.Time
@@ -111,10 +113,11 @@ type Status struct {
 
 // Mirror replicates the central registry into a store.
 type Mirror struct {
-	opts  Options
-	st    store.Store
-	check *handlers.Validator
-	log   zerolog.Logger
+	opts     Options
+	upstream *url.URL // opts.Upstream, parsed: forwards take only its scheme and host
+	st       store.Store
+	check    *handlers.Validator
+	log      zerolog.Logger
 
 	applied     atomic.Int64
 	upstreamSeq atomic.Int64
@@ -126,7 +129,12 @@ type Mirror struct {
 // New creates a mirror of opts.Upstream into st. Call Init before serving.
 func New(st store.Store, opts Options, log zerolog.Logger) *Mirror {
 	if opts.Client == nil {
-		opts.Client = &http.Client{Timeout: 10 * time.Second}
+		opts.Client = &http.Client{
+			Timeout: 10 * time.Second,
+			// The upstream answers reads itself; a redirect would send a
+			// forwarded read somewhere it did not name.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
@@ -134,11 +142,17 @@ func New(st store.Store, opts Options, log zerolog.Logger) *Mirror {
 	if opts.PageSize <= 0 {
 		opts.PageSize = 100
 	}
+	upstream, err := url.Parse(opts.Upstream)
+	if err != nil || upstream.Host == "" {
+		// config.LoadConfig refuses such a URL; forwards then fail closed.
+		upstream = &url.URL{}
+	}
 	m := &Mirror{
-		opts:  opts,
-		st:    st,
-		check: handlers.NewValidator(st, opts.MaxOps),
-		log:   log.With().Str("component", "mirror").Str("upstream", opts.Upstream).Logger(),
+		opts:     opts,
+		upstream: upstream,
+		st:       st,
+		check:    handlers.NewValidator(st, opts.MaxOps),
+		log:      log.With().Str("component", "mirror").Str("upstream", opts.Upstream).Logger(),
 	}
 	m.wasStale.Store(true)
 	return m
@@ -438,14 +452,25 @@ type forwarded struct {
 	body        []byte
 }
 
-// forward asks the upstream the same read.
+// forward asks the upstream the same read. The target is the upstream's
+// scheme and host with the request's routed path and query: nothing from the
+// raw request line can name another host.
 func (m *Mirror) forward(c *fiber.Ctx) (*forwarded, error) {
+	if m.upstream.Host == "" {
+		return nil, errors.New("no upstream to forward to")
+	}
+	path := string(c.Request().URI().Path())
+	if !strings.HasPrefix(path, "/") {
+		return nil, fmt.Errorf("refusing to forward path %q", path)
+	}
+	target := &url.URL{
+		Scheme:   m.upstream.Scheme,
+		Host:     m.upstream.Host,
+		Path:     strings.TrimRight(m.upstream.Path, "/") + path,
+		RawQuery: string(c.Request().URI().QueryString()),
+	}
 	ctx, cancel := context.WithTimeout(c.UserContext(), forwardTimeout)
 	defer cancel()
-	target, err := url.Parse(m.opts.Upstream + c.OriginalURL())
-	if err != nil {
-		return nil, err
-	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		return nil, err

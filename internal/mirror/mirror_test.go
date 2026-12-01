@@ -98,6 +98,8 @@ type mirrored struct {
 	clock *clock
 }
 
+// newMirror mirrors upstream into st (a fresh memory store when nil), with
+// mirror.New's own HTTP client.
 func newMirror(t *testing.T, upstream string, st store.Store) *mirrored {
 	t.Helper()
 	if st == nil {
