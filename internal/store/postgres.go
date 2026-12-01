@@ -122,6 +122,59 @@ func (s *PostgresStore) AppendAfter(ctx context.Context, didStr string, expected
 	return seq, nil
 }
 
+func (s *PostgresStore) Replicate(ctx context.Context, rec OperationRecord, expectedHead string) error {
+	opJSON, err := json.Marshal(rec.Operation)
+	if err != nil {
+		return fmt.Errorf("marshal operation: %w", err)
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// The same locks, in the same order, as AppendAfter: two mirror replicas
+	// sharing one database then cannot both land a record.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, rec.DID); err != nil {
+		return fmt.Errorf("lock did: %w", err)
+	}
+	var head string
+	err = tx.QueryRow(ctx, `SELECT cid FROM operations WHERE did = $1 ORDER BY seq DESC LIMIT 1`, rec.DID).Scan(&head)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("query head: %w", err)
+	}
+	if head != expectedHead {
+		return ErrHeadChanged
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, seqOrderLock); err != nil {
+		return fmt.Errorf("lock seq order: %w", err)
+	}
+	var headSeq int64
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(seq), 0) FROM operations`).Scan(&headSeq); err != nil {
+		return fmt.Errorf("query head seq: %w", err)
+	}
+	if rec.Seq <= headSeq {
+		return ErrSeqOrder
+	}
+
+	if _, err := tx.Exec(ctx, `INSERT INTO operations (seq, did, cid, operation, created_at) VALUES ($1, $2, $3, $4, $5)`,
+		rec.Seq, rec.DID, rec.CID, opJSON, rec.CreatedAt); err != nil {
+		return fmt.Errorf("insert operation: %w", err)
+	}
+	// An explicit seq leaves the BIGSERIAL sequence behind. Move it up, so a
+	// mirror promoted to central registry numbers its next append above
+	// every seq it replicated. rec.Seq is above every row, so this is safe
+	// even where the sequence was further on.
+	if _, err := tx.Exec(ctx, `SELECT setval(pg_get_serial_sequence('operations', 'seq'), $1)`, rec.Seq); err != nil {
+		return fmt.Errorf("advance seq: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
+}
+
 // HeadSeq reads the seq primary key's last entry.
 func (s *PostgresStore) HeadSeq(ctx context.Context) (int64, error) {
 	var seq int64
@@ -309,6 +362,32 @@ func (s *MemoryStore) AppendAfter(_ context.Context, didStr string, expectedHead
 	s.records = append(s.records, rec)
 	s.byDID[didStr] = append(s.byDID[didStr], idx)
 	return rec.Seq, nil
+}
+
+func (s *MemoryStore) Replicate(_ context.Context, rec OperationRecord, expectedHead string) error {
+	rec.DID = strings.Clone(rec.DID)
+	rec.CID = strings.Clone(rec.CID)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var head string
+	if indices := s.byDID[rec.DID]; len(indices) > 0 {
+		head = s.records[indices[len(indices)-1]].CID
+	}
+	if head != expectedHead {
+		return ErrHeadChanged
+	}
+	if rec.Seq <= s.seq {
+		return ErrSeqOrder
+	}
+
+	s.seq = rec.Seq
+	rec.CreatedAt = rec.CreatedAt.UTC()
+	idx := len(s.records)
+	s.records = append(s.records, rec)
+	s.byDID[rec.DID] = append(s.byDID[rec.DID], idx)
+	return nil
 }
 
 func (s *MemoryStore) HeadSeq(context.Context) (int64, error) {
