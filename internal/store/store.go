@@ -17,6 +17,10 @@ func IsHeadChanged(err error) bool {
 	return errors.Is(err, ErrHeadChanged)
 }
 
+// ErrSeqOrder is returned by Replicate for a record whose seq is not above
+// every seq the store already holds.
+var ErrSeqOrder = errors.New("replicated seq is not above the store's head seq")
+
 // OperationRecord is a stored operation with metadata.
 type OperationRecord struct {
 	DID       string        `json:"did"`
@@ -60,6 +64,14 @@ type Store interface {
 	// HeadSeq returns the highest sequence number the store holds, or 0 when
 	// it holds nothing.
 	HeadSeq(ctx context.Context) (int64, error)
+
+	// Replicate stores a record exactly as the central registry stored it, at
+	// its seq and createdAt, so that a mirror serves the same reads and the
+	// same export. Like AppendAfter it lands only while the DID's head is
+	// expectedHead (ErrHeadChanged otherwise), and only when rec.Seq is above
+	// every seq the store holds (ErrSeqOrder otherwise). Seqs may skip: the
+	// central registry's sequence has gaps. Only a mirror calls it.
+	Replicate(ctx context.Context, rec OperationRecord, expectedHead string) error
 
 	// GetLatest retrieves the most recent operation for a DID.
 	GetLatest(ctx context.Context, did string) (*OperationRecord, error)
