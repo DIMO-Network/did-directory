@@ -67,9 +67,15 @@ func New(cfg *config.Settings, st store.Store, log zerolog.Logger) *fiber.App {
 				log.Info().Msg("health check: store reachable, ready")
 			}
 		}
-		return c.JSON(fiber.Map{
-			"status": "ok",
-		})
+		out := fiber.Map{"status": "ok"}
+		// The head seq is informational: a writer compares it with the seq
+		// its submit returned. A saturated pool skips it, as it skips Ping.
+		if !busy {
+			if seq, err := st.HeadSeq(ctx); err == nil {
+				out["seq"] = seq
+			}
+		}
+		return c.JSON(out)
 	})
 
 	// Initialize handlers.

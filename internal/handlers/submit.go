@@ -114,7 +114,8 @@ func (h *SubmitHandler) handleCreate(c *fiber.Ctx, didParam string, op *did.Oper
 	}
 
 	// Store the genesis operation, but only while the log is still empty.
-	if err := h.store.AppendAfter(c.Context(), didParam, "", cid, op); err != nil {
+	seq, err := h.store.AppendAfter(c.Context(), didParam, "", cid, op)
+	if err != nil {
 		if store.IsHeadChanged(err) {
 			return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 				"error": "DID already exists",
@@ -126,11 +127,12 @@ func (h *SubmitHandler) handleCreate(c *fiber.Ctx, didParam string, op *did.Oper
 		})
 	}
 
-	h.log.Info().Str("did", didParam).Str("cid", cid).Msg("DID created")
+	h.log.Info().Str("did", didParam).Str("cid", cid).Int64("seq", seq).Msg("DID created")
 
 	return c.Status(fiber.StatusOK).JSON(fiber.Map{
 		"did": didParam,
 		"cid": cid,
+		"seq": seq,
 	})
 }
 
@@ -243,7 +245,8 @@ func (h *SubmitHandler) handleUpdate(c *fiber.Ctx, didParam string, op *did.Oper
 	// rotation keys, the count, the transition — was decided from head (which
 	// is op.Prev), and a concurrent writer may have moved on since. The store
 	// enforces that, so it does not rest on the check above alone.
-	if err := h.store.AppendAfter(c.Context(), didParam, head.CID, cid, op); err != nil {
+	seq, err := h.store.AppendAfter(c.Context(), didParam, head.CID, cid, op)
+	if err != nil {
 		if store.IsHeadChanged(err) {
 			return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 				"error":    "prev CID does not match current head",
@@ -259,11 +262,13 @@ func (h *SubmitHandler) handleUpdate(c *fiber.Ctx, didParam string, op *did.Oper
 	h.log.Info().
 		Str("did", didParam).
 		Str("cid", cid).
+		Int64("seq", seq).
 		Str("type", op.Type).
 		Msg("DID updated")
 
 	return c.Status(fiber.StatusOK).JSON(fiber.Map{
 		"did": didParam,
 		"cid": cid,
+		"seq": seq,
 	})
 }
