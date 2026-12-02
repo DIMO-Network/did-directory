@@ -1,7 +1,7 @@
 # Pushed revocation, sync, acceptance, notices and host moves
 
 **Date:** 2026-12-02
-**Status:** Draft for review. Nothing here is built. Open items 1–3 settled on 2026-12-02 (decisions 43–45).
+**Status:** Draft for review. Nothing here is built. Phase 1 (§3.2) is the work to schedule now. Everything in §4–§8 waits for the triggers in §3.3. Decisions 43–45 were settled on 2026-12-02, and 43 and 45 were then revised the same day when the push engine moved to Phase 2.
 **Builds on:** `2026-09-16-dimo-orgs-fleets-delegation-design.md` (§2, §6, §11, decisions 1, 3 and 27, §20) and `../plans/2026-09-22-org-host-plan.md` (§3.5, §5, §7).
 **Prompted by:** the atproto Spaces public beta of 2026-12-01. Sources are listed at the end.
 
@@ -9,17 +9,19 @@
 
 ## 1. Summary
 
-The Spaces beta confirms §2 of the design spec. Spaces is not our permission model, and our org repository should not become a Space (§2 below). The beta does ship answers to five problems that we have marked open or not built. This spec adopts them, in our terms:
+The Spaces beta confirms §2 of the design spec. Spaces is not our permission model, and our org repository should not become a Space (§2 below). The beta does ship answers to five problems that we have marked open or not built. This spec designs all five in our terms, but builds only a small first phase now (§3):
 
 | # | Problem today | What Spaces or Atmosphere Groups does | What we build | Where |
 |---|---|---|---|---|
 | 1 | A revoked grant's tokens stay valid until they expire: 15 minutes for live abilities, 2 hours for history. Nothing tells dq. After a sale, a token minted before the sale with an open-ended window reads the new owner's data until it expires. | Short credentials, plus the authority pushes revoked credential ids (`notifyCredentialsRevoked`). Hosts keep each id for the credential's maximum lifetime. | dauth registers each token's `jti` when it calls `/authorize`. The host re-evaluates the registrations that a commit or a control change touches, and publishes the `jti`s whose coverage shrank. dq refuses them. | org host, dauth, dq |
 | 2 | Mirrors poll `/export` every second, so load grows with every node. `ORG_COVERAGE` is planned as a NATS stream, which does not leave a node. | A notice only says "this changed". The receiver pulls the data from its source and verifies it. | Long-poll (`?after=&wait=`) on `/export`, on the commit log and on every new feed in this spec. Connections are outbound only, so a node behind NAT works. | did-directory, org host |
-| 3 | Grantee countersignature (decision 3) is not built. | Membership has two sides: the group writes `membership` and the member writes `confirmation`. | An acceptance record signed by the grantee's own key and kept in the grantor's repository. A grant with `terms` waits for it. | org host, `pkg/proof`, dimocli |
+| 3 | Grantee countersignature (decision 3) is not built. | Membership has two sides: the group writes `membership` and the member writes `confirmation`. | A detached acceptance signed by the grantee's own key, stored by the grantor's host beside its grants. A grant with `terms` waits for it. | org host, `pkg/proof`, dimocli |
 | 4 | Lender notification (decision 1) and the dissolve notice (§2) are not built. | Each user hosts an `inbox` space that anyone may write to and only the owner reads. | An inbox per DID on an org host, written with notices signed by the sender's `#dimo_org` key. | org host, DID document |
 | 5 | Nothing says what moves when an org changes host. A proof whose commits predate a `#dimo_org` rotation does not verify (`pkg/proof/anchors.go:28`). | The signed group state migrates. Join requests, the moderation queue and OAuth sessions stay behind. | The new host imports the signed log, and each commit is verified against the key in force when it was made. Everything else stays behind. | org host, `pkg/repo`, `pkg/proof` |
 
 A sixth item corrects the design spec where it is out of date (§2 and §6.2). That correction lands with this spec.
+
+**What we build now** is not the table above: era-bound tokens, 5-minute live tokens and per-period commit keys (§3.2). They close the leaks that matter today without adding any stateful service.
 
 ## 2. What the beta says, against what our §2 said
 
@@ -35,30 +37,84 @@ A sixth item corrects the design spec where it is out of date (§2 and §6.2). T
 
 The `managedspace`, notice-format and HMAC rows come from parts of proposal 0016 that we read only in summary. The atproto site says its spec page is not complete, and the beta may still change. Nothing in the design below depends on those details being exact.
 
-## 3. Decisions proposed
+## 3. Phasing and decisions
 
-Numbered after the design spec's decision 31. Once confirmed they move into its decision tables.
+### 3.1 Why phase it
 
-| # | Decision | Why |
+The first draft built all five items at once. That is about six new pieces of infrastructure across three repositories: registrations, read-set indexes, re-evaluation workers, three notice feeds, an inbox and an import path. Most of it serves a topology we do not run yet. v1 is one org host serving every org, self-hosting is out of scope (plan §2), and dimo-node deploys neither an org host nor a mirror. The risks we actually carry today are narrower:
+
+| Risk today | Exposure | Cheapest fix |
 |---|---|---|
-| 32 | **Revocation is pushed by token id.** dauth registers each token's `jti` at `/authorize`. The host publishes the `jti`s to revoke, and dq keeps a set of them. | dq never evaluates anything (principle 5). Spaces revokes by `jti` in the same way. |
-| 33 | **A registration holds everything its evaluation read.** | Coverage depends on more than the chain. A member's role is not in `Coverage.Chain` (`useRole` adds nothing to it), and memberships, custody, exclusive holds and control all change coverage. The recorder already captures what an evaluation reads, for proofs. |
-| 34 | **Revoke only when coverage shrinks.** The host re-runs the registered evaluation. Coverage that stays the same or widens revokes nothing. | The booking SDK recommits every live grant on every sync. Revoking whenever a record is touched would end every renter's token at each sync. |
-| 35 | **Control changes count.** The host follows the registry and treats an op on a vehicle DID as touching that vehicle. | This closes the leak after a sale. |
-| 36 | **Long-poll, never callbacks.** Every feed takes `?after=&wait=`. | Nodes may run behind NAT. Catch-up and live updates use one code path. Spaces uses callbacks to a public HTTPS endpoint, and we deliberately do not. |
-| 37 | **Expiry stays the guarantee.** Push is the fast path. Lifetimes are unchanged (decision 43). dq fails closed for live abilities when its list is stale, and stays open for history. | A missed notice costs no more than today. Live abilities act on the car. |
-| 38 | **An acceptance is signed by the grantee and kept by the grantor.** | Unlike Atmosphere Groups members, persons have no repository to hold a confirmation. The grantee's own signature makes the record non-repudiable even though the grantor's host commits it. |
-| 39 | **One acceptance per (grantor, grantee, terms).** | A renter accepts the rental contract once, and every grant compiled from it then commits unattended. |
-| 40 | **Notices are signed hints.** Each is signed by the sender's `#dimo_org` key and verified against its DID document. A notice carries a URI, never authority. | Spaces checks notices against the authority's DID keys in the same way. |
-| 41 | **A host move carries only the signed log.** Pending writes, registrations, replay records, the inbox and keys stay behind. | This matches Atmosphere Groups, whose host-private state does not migrate. |
-| 42 | **A commit verifies against the key in force when it was made.** | Moves need it. It also fixes proofs across an ordinary rotation. |
-| 43 | **History tokens keep their 2-hour lifetime; live abilities keep 15 minutes.** Settled 2026-12-02. | With pushed revocation, a long lifetime costs something only when a notice is missed. Revisit with feed-lag data once step 5 ships. Spaces' 60-minute cap is the fallback. |
-| 44 | **dq refuses live abilities when its revocation list is more than 60 seconds stale, and keeps serving history** (`REVOCATION_MAX_LAG`). Settled 2026-12-02. | On a stale list, a command can act on a car that someone else now holds. A history read stays bounded by the token's windows and expiry. |
-| 45 | **Party attributes are DIMO-signed records in one public repository that every host reads** (§8). Settled 2026-12-02. | A per-host table diverges once there is more than one host. Proofs today carry party attributes on the host's word alone. |
+| After a sale, an insurer's token minted before the sale reads the new owner's data. Its window is open-ended (`pkg/delegation/interval.go`: nil ends are unbounded). | up to 2 h | Bind each token grant to the vehicle's control era. dq refuses the token once the era moves. |
+| After a sale, the seller's controller token (decision 30) still sends commands to the sold car. | up to 15 min | The same era check. |
+| After a return, the renter's unlock token still works. After a pickup, the operator's command token still works during custody. A departed member's tokens still work. | up to 15 min | Live tokens last 5 minutes. |
+| A grant is tombstoned without a sale: an insurer's contract ends, say. Its history token keeps reading data in the grant's windows, including data recorded after the revocation. | up to 2 h | None in Phase 1; this is the residual we accept. Pushed revocation (§4) is the fix, and a customer objecting to it is the trigger. |
+| A proof whose commits predate a `#dimo_org` rotation does not verify (`pkg/proof/anchors.go:28-30`). | every rotation | Verify each commit against the key in force when it was made. |
+
+The era check plus 5-minute live tokens cover the high-harm cases at a small fraction of the push engine's cost. They add no new stateful service, and the push engine (§4) stays available if they turn out not to be enough. Everything else waits for a concrete trigger (§3.3).
+
+### 3.2 Phase 1: build now
+
+1. **Commit keys by period (decision 42).** `repo.VerifyLog` and `proof.DirectoryAnchors` take a key schedule built from the registry's audit log (§8, "Key schedule"). Size: small, did-directory only.
+2. **Era-bound tokens (decision 46).**
+   - **Host.** The `/authorize` answer gains `era`: the vehicle's current `control.Era.Number` at evaluation. The host already reads control state to check openings.
+   - **dauth.** Each grant in the access token carries that `era`.
+   - **dq.** Before serving a grant, dq reads the subject's control state (`GET /:did/control` on `DIRECTORY_URL`, the node's mirror once there is one, cached for at most 5 seconds). It refuses the token with 401 `token_stale` when the current era's `Number` differs from the grant's `era`, or the DID is deactivated. A transfer, `dimo_revoke_since` and a tombstone all move or end the era, so the post-sale leak and the seller's commands end within mirror lag plus cache, about 10 seconds.
+   - **No answer.** When dq cannot read control state, because its mirror is stale and the central registry does not answer, it refuses live abilities and serves history (decision 44). It counts and alerts on every such read.
+   - **Size.** Small in each of three repositories, and the only new dependency is dq reading the registry, which §20 already plans for every node service.
+3. **Live tokens last 5 minutes (decision 43, revised).** This is a dauth setting. It bounds return, pickup and departure to 5 minutes. The cost is one more `/exchange` and `/authorize` per live session every 5 minutes. Measure the p99 of both before and after.
+4. **Design spec corrections** (§2, §6.2). Done.
+
+**Rollout.** The host ships first; its new `era` field is additive. dauth ships next, adding `era` to grants and the 5-minute live lifetime. dq enforces last. dq refuses grants without `era` only from 2 hours after the last dauth replica ships, once the longest-lived old token has expired. That is a deploy order, not a compatibility path (decision 17).
+
+**Observability.** dq: `token_stale_total`, plus the latency and failures of control-state reads. dauth: exchanges per minute, split live and history. Host: `/authorize` p99. Alert when dq serves history without being able to read control state.
+
+**Tests.** In the demo's sale step, the insurer's pre-sale token is refused with `token_stale` on its next query, and so is the seller's controller token. Neither waits for expiry. In `internal/orghost`, the `/authorize` answer carries the era at host clock, including across a `revoke-since`.
+
+### 3.3 Phase 2: build on a trigger
+
+The designs in §4–§8 stay as written and are built only when their trigger fires.
+
+| Item | Build when | Design |
+|---|---|---|
+| Pushed revocation by token id | A customer or regulator needs revocation of something other than control (a tombstoned grant, a role, custody) faster than 5 minutes for live abilities or 2 hours for history. Or 5-minute live tokens push exchange load past budget. | §4 |
+| Long-poll | The first Phase 2 feed is built, or mirrors' polling shows in the registry's load. Today a quiet `/export?after=head` is one index lookup a second per mirror. | §5 |
+| Acceptance | Legal requires countersignature, and the booking apps can collect a signature at booking. Turning it on before then parks every booking grant that carries `terms`. | §6 |
+| Inbox | The first consumer lien or other `revocableBy: either` grant with a lender goes live (decision 1). | §7 |
+| Host moves | Self-hosting, or a second org host. | §8 |
+| Party repository | A second org host. | §8 |
+
+### 3.4 Decisions
+
+Numbered after the design spec's decision 31. Phase 1 decisions move into its decision tables when they ship.
+
+| # | Decision | Status | Why |
+|---|---|---|---|
+| 32 | **Revocation is pushed by token id.** dauth registers each token's `jti` at `/authorize`. The host publishes the `jti`s to revoke, and dq keeps a set of them. | Phase 2 | dq never evaluates anything (principle 5). Spaces revokes by `jti` in the same way. |
+| 33 | **A registration holds everything its evaluation read.** | Phase 2 | Coverage depends on more than the chain. A member's role is not in `Coverage.Chain` (`useRole` adds nothing to it), and memberships, custody, exclusive holds and control all change coverage. |
+| 34 | **Revoke only when coverage shrinks.** | Phase 2 | The booking SDK recommits every live grant on every sync. Revoking on any touch would end every renter's token at each sync. |
+| 35 | **Control changes count.** | Replaced by 46 in Phase 1 | The era check closes the post-sale leak without the host following the registry. |
+| 36 | **Long-poll, never callbacks.** | Phase 2 | Nodes may run behind NAT. Spaces uses callbacks to a public endpoint, and we deliberately do not. |
+| 37 | **Expiry stays the guarantee; push is the fast path.** | Phase 2 | A missed notice costs no more than the lifetime. |
+| 38 | **An acceptance is a detached signature by the grantee, stored beside the grant, not a repository record.** | Phase 2, revised | Every repository write stays an act of its org, committed by a member through the write checks. A grantee-written record committed under the grantor's key would open a non-member write path into every repository. A detached signature is self-verifying, so it needs no commit. |
+| 39 | **One acceptance per (grantor, grantee, terms).** | Phase 2 | A renter accepts the rental contract once. |
+| 40 | **Notices are signed hints, accepted only from a sender with a relationship to the recipient.** | Phase 2, revised | The signature alone would let any registered org write to any inbox. |
+| 41 | **A host move carries the signed log and the detached acceptances, nothing else.** | Phase 2 | This matches Atmosphere Groups, whose host-private state does not migrate. |
+| 42 | **A commit verifies against the key in force when it was made.** | Phase 1 | Every rotation of `#dimo_org` breaks proof verification today. |
+| 43 | **Live tokens last 5 minutes, history tokens 2 hours.** | Phase 1. Revised 2026-12-02 from 15 minutes, once push moved to Phase 2. | Spaces' answer: short expiry is the primary revocation mechanism. Commands are rare, so the extra exchanges are cheap. History keeps 2 hours: the era check covers the case that leaks another party's data. The residual is a revoked grantee reading its own former grant's windows for up to 2 hours (§3.1). |
+| 44 | **When dq cannot establish freshness, it refuses live abilities and serves history.** This applies to control state in Phase 1 and to the revocation list in Phase 2 (`REVOCATION_MAX_LAG`, 60 seconds). | Phase 1 | A live ability acts on a car someone else may now hold. A history read stays bounded by the token's windows and expiry. |
+| 45 | **Party attributes are DIMO-signed records in one public repository that every host reads** (§8). | Phase 2. Revised 2026-12-02 from settled. | It only matters with a second host. Until then, proofs carry party attributes on the host's word, a known limitation. |
+| 46 | **Each grant carries the vehicle's control era, and dq refuses a token whose era is no longer current.** | Phase 1 | It closes the post-sale leak and the seller's commands in about 10 seconds, with no new stateful service. |
 
 ---
 
-## 4. Pushed revocation
+## 4. Pushed revocation (Phase 2)
+
+**Before building this, plan for:**
+- **Fan-out.** A commit that claims exclusivity over a tag touches every vehicle in the tag. At 10,000 cars with live tokens outstanding, one commit re-evaluates thousands of registrations. It needs touches coalesced per registration and a per-commit budget, with a fallback that revokes without re-evaluating once the budget is spent.
+- **Coupling.** Every exchange becomes a host write, so the host's write latency is added to every token minted.
+- **Divergence.** "Coverage shrank" must shape grants exactly as dauth does: grouped by windows, restricted to the requested abilities and vehicle. Share golden vectors between did-directory and dauth, as `cmd/didvectors` does for the registry.
+- **A cheaper middle step.** Revoke only on tombstones of records in the token's chain. That needs no read sets, but it misses roles and custody: 5-minute live tokens bound those, and history would keep up to 2 hours.
 
 ### 4.1 Registration
 
@@ -85,14 +141,14 @@ The recorder (`internal/orghost/proof.go`) wraps the resolver and records each c
 | `Custody(org, vehicle, holder)` | `custody <org> <vehicle>` | a commit of a `network.dimo.org.custody` in `org` for that vehicle |
 | `Exclusives(vehicle)` | `exclusives <vehicle>` | a commit of any record that claims exclusivity (custody, or a delegation the store indexes under `dimo:exclusive`) over that vehicle. For one that covers a tag, that means every vehicle in the tag at commit time. |
 | `Opening(vehicle, era, controller)` | `opening <vehicle>` | a commit of a `network.dimo.org.vehicleControl` for that vehicle |
-| `ControlState(vehicle)` | `control <vehicle>` | a registry operation on the vehicle's DID (§4.3) |
+| `ControlState(vehicle)` | not tracked | Control changes are the era check's job (decision 46). |
 | `Party(did)` | `party <did>` | a commit of `network.dimo.party/<did>` in the party repository, as the host's copy receives it (§8) |
 
-A test walks the `delegation.Resolver` interface and fails when a method has no row here. It follows the same pattern as the test that fails when a record field has no place in the ODRL policy.
+A test walks the `delegation.Resolver` interface and fails when a method has no row here, including the untracked one. It follows the same pattern as the test that fails when a record field has no place in the ODRL policy.
 
 ### 4.3 Re-evaluation
 
-After each commit, and off the write path, the host finds the live registrations with a touched key and re-runs the evaluation each one registered (`Authorize` or `AuthorizeController`) at the host clock. Control state is read uncached for this. The host revokes a registration when:
+After each commit, and off the write path, the host finds the live registrations with a touched key and re-runs the evaluation each one registered (`Authorize` or `AuthorizeController`) at the host clock. The host revokes a registration when:
 
 - the evaluation now refuses, or
 - a live ability in the registered coverage is no longer live (including one now suspended by a hold), or
@@ -100,7 +156,7 @@ After each commit, and off the write path, the host finds the live registrations
 
 Coverage that widens revokes nothing. A resolver error is retried for up to 60 seconds. After that the host revokes with code `unavailable`, so it fails closed: the client simply exchanges again.
 
-**Control changes.** The host follows the registry by long-poll on `DIRECTORY_URL/export` (on a node, that is the node's mirror), with a persisted cursor. An op on DID V touches `control V` and evicts V from the control cache (`CONTROL_CACHE_TTL`). That eviction also stops a fresh `/authorize` from minting against control that is up to 30 seconds stale after a transfer.
+**Control changes** are not this engine's job. dq's era check (decision 46) refuses those tokens. The host does not follow the registry.
 
 ### 4.4 The notice feed
 
@@ -110,7 +166,7 @@ Coverage that widens revokes nothing. A resolver error is retried for up to 60 s
 {"seq": 41, "kind": "revoked", "jti": "9c1f…", "exp": "2026-12-02T17:00:00Z", "at": "2026-12-02T15:12:03Z", "code": "not_covered", "cause": "at://did:dimo:avis…/network.dimo.org.custody/b-123:2026-12-02T09:00:00Z"}
 ```
 
-`code` reuses the `/authorize` codes and adds `unavailable` (§4.3) and `moved` (§8). `cause` names the commit or registry op that set off the re-evaluation. The host keeps each line until its `exp` plus 5 minutes. An `after` below the oldest line still held answers 410, and the issuer must then treat every live registration on this host as revoked.
+`code` reuses the `/authorize` codes and adds `unavailable` (§4.3) and `moved` (§8). `cause` names the commit that set off the re-evaluation. The host keeps each line until its `exp` plus 5 minutes. An `after` below the oldest line still held answers 410, and the issuer must then treat every live registration on this host as revoked.
 
 ### 4.5 dauth (in its repository)
 
@@ -126,17 +182,19 @@ Coverage that widens revokes nothing. A resolver error is retried for up to 60 s
 
 ### 4.7 What this bounds
 
-When the feeds are healthy, revocation lag is the commit, plus re-evaluation, plus two long-poll hops: seconds. For a missed notice it is the token's expiry, as today. These cases become tests (§11, step 4):
+When the feeds are healthy, revocation lag is the commit, plus re-evaluation, plus two long-poll hops: seconds. For a missed notice it is the token's expiry, as today. These cases become tests:
 
 | Event | Token revoked | Code |
 |---|---|---|
 | Return: the booking SDK tombstones the renter's grants | the renter's live unlock token | `revoked` |
 | Pickup: custody claims exclusivity over the car | the telematics partner's command token | `exclusive_hold` |
-| Sale: `dimocli transfer` | the insurer's history token whose window was open-ended | `not_covered` (the window now ends at the transfer) |
+| An insurer's grant is tombstoned (no sale) | the insurer's history token | `revoked` |
 | A member leaves: their role is tombstoned | every token the member minted through that role | `unauthorized` |
 | Booking re-sync with nothing changed | none | |
 
-## 5. Long-poll sync
+## 5. Long-poll sync (Phase 2)
+
+Not needed for Phase 1. Mirrors keep polling once a second until a trigger in §3.3 fires.
 
 These routes take `wait` (seconds, at most 25): `GET /export` (did-directory), `GET /orgs/:org/commits`, `GET /notices`, `GET /inbox` and `GET /orgs/:org/inbox` (org host), and `GET /revoked` (dauth). When nothing lies past `after`, the request is held until something does or `wait` runs out. The answer is then whatever exists, possibly nothing, with the head header. Appends signal waiting requests in-process. With Postgres and several replicas, a `LISTEN/NOTIFY` per feed does the signalling, and the handler re-checks every second as a floor.
 
@@ -144,13 +202,13 @@ These routes take `wait` (seconds, at most 25): `GET /export` (did-directory), `
 
 **Org commits.** When the coverage index (§11.2, deferred) is built, it follows `GET /orgs/:org/commits?wait=` rather than a NATS stream. A backup or read replica of an org's repository follows the same route under `org:admin`.
 
-## 6. Acceptance (decision 3)
+## 6. Acceptance (decision 3, Phase 2)
 
-The record lives in the grantor's repository:
+An acceptance is a signed object that the grantor's host stores beside its grants. It is not a repository record (decision 38):
 
 ```json
 {
-  "$type": "network.dimo.acceptance",
+  "type": "dimo.acceptance.v1",
   "grantor": "did:dimo:avis…",
   "grantee": "did:dimo:renter…",
   "terms": "sha256:9f2c…",
@@ -172,16 +230,17 @@ At: <signedAt, RFC 3339 UTC>
 ```
 
 - **Who signs.** A person or service grantee signs with its `#signing` key, the same key and signature form as a `/signin` challenge, so any client that can sign in can accept. An org grantee's acceptance is signed by its host with the org's `#dimo_org` key, for a member holding `org:admin` (`POST /orgs/:grantee/accept {grantor, terms}`). `acceptedBy` records that member.
-- **Who writes.** The grantee writes the acceptance with `POST /orgs/:grantor/network.dimo.acceptance` and the `write` scope, with `grantee` equal to the caller and `grantor` equal to the repository. It is the only collection a non-member may write. The host verifies `sig` against the named key as it stood at `signedAt` (from the registry), and requires `signedAt` to be within the directory's ±5 minute skew of the commit. It then commits the record under the grantor's key, like every other record.
-- **Uniqueness.** There is one live acceptance per (grantor, grantee, terms). The grantee cannot tombstone it, because an accepted contract is not undone by deleting a record. Ending the agreement means the grantor tombstones the grants, and the grantor may tombstone the acceptance.
-- **Parking.** A delegation commit with non-empty `terms` and no live acceptance for (repository, `to`, `terms`) parks with reason `awaiting_acceptance`, and an `acceptance-requested` notice (§7) goes to `to`. When the acceptance commits, every pending write whose only remaining reason was the acceptance commits, as an approval would make it. The grantee may read pending writes that name it with this reason. Any other pending write keeps the 404 rule.
-- **Proofs.** A coverage proof whose chain holds a delegation with `terms` includes the acceptance and its commit, and `pkg/proof.Verify` checks the signature. The evaluator does not check acceptance; it is a commit-time check, like approvals (decision 27).
+- **Who submits.** The grantee posts it with `POST /orgs/:grantor/acceptances` and the `write` scope, with `grantee` equal to the caller. The host verifies `sig` against the named key as it stood at `signedAt` (from the registry), requires `signedAt` to be within the directory's ±5 minute skew of now, and stores the acceptance in its own table. The repository and its write checks are untouched: no non-member ever writes to a repository.
+- **Uniqueness.** There is one acceptance per (grantor, grantee, terms), and it cannot be withdrawn, because an accepted contract is not undone by deleting a row. Ending the agreement means the grantor tombstones the grants.
+- **Parking.** A delegation commit with non-empty `terms` and no live acceptance for (repository, `to`, `terms`) parks with reason `awaiting_acceptance`, and an `acceptance-requested` notice (§7) goes to `to`. When the acceptance is stored, every pending write whose only remaining reason was the acceptance commits, as an approval would make it. The grantee may read pending writes that name it with this reason. Any other pending write keeps the 404 rule.
+- **Proofs.** A coverage proof whose chain holds a delegation with `terms` includes the acceptance, and `pkg/proof.Verify` checks its signature against the grantee's key history. It needs no commit, because the signature alone shows who accepted what. The evaluator does not check acceptance; it is a commit-time check, like approvals (decision 27).
 - **Bookings.** The renter accepts the rental contract's hash once, at booking. Every grant the booking compiles with that hash then commits unattended. `dimocli accept --grantor --terms` drives this in the demo.
+- **Switching it on.** Booking grants carry `terms` today (`pkg/agreement`), so turning acceptance on before the booking apps collect a signature parks every booking. Gate it per commit policy (for example `rental-booking`), not globally, and switch it on only when the apps ship the signing step.
 
-## 7. Inbox (decision 1, §2's dissolve notice)
+## 7. Inbox (decision 1, §2's dissolve notice, Phase 2)
 
 - **Where.** A DID document may name its inbox with a `dimo_inbox` service (type `DimoInbox`). If it does not, the inbox is the `dimo_org_host`. If there is none, it is `DEFAULT_INBOX_URL`, the DIMO-run host. `dimocli update --inbox` sets the service.
-- **Write.** `POST /inbox/:did` takes a notice JWT signed by the sender org's `#dimo_org` key. Its header has `typ: dimo-notice+jwt`. Its claims are `iss` (the sender DID), `aud` (the recipient DID), `jti`, `iat`, `kind`, `subject` and an optional `via`. The signature is the authentication. The host verifies it against `iss`'s DID document, drops a repeated `jti`, and rate-limits per `iss`. In v1 every write is local to the one host.
+- **Write.** `POST /inbox/:did` takes a notice JWT signed by the sender org's `#dimo_org` key. Its header has `typ: dimo-notice+jwt`. Its claims are `iss` (the sender DID), `aud` (the recipient DID), `jti`, `iat`, `kind`, `subject` and an optional `via`. The signature is the authentication. The host verifies it against `iss`'s DID document, drops a repeated `jti`, and rate-limits per `iss`. It also requires a relationship (decision 40): `iss` must hold, on this host, a delegation or pending write naming the recipient, or be the `via` of one. Registering an org is cheap, so a valid signature alone would let anyone fill anyone's inbox. In v1 every write is local to the one host.
 - **Read.** `GET /inbox?after=&wait=` serves the caller (`read` scope). `GET /orgs/:org/inbox` serves members holding `org:admin`. Lines carry the JWT as received, so the recipient can verify it again. Notices are kept 30 days.
 - **Kinds, v1:**
 
@@ -192,16 +251,18 @@ At: <signedAt, RFC 3339 UTC>
 
 `revoked` is decision 1's lender notification and §2's dissolve notice. It tells a holder of synced data that the basis for it is gone. What the holder must then delete is the grant's retention `duty`, which code does not enforce. A notice is a hint: the recipient reads the record or pending write itself, and nothing in a notice grants or proves anything. Reaching the end of a validity window sends nothing in v1 (§12, open item 5).
 
-## 8. Host moves
+## 8. Host moves (Phase 2, except the key schedule)
 
-| Moves (in the signed log) | Stays (host-private) |
+The key schedule below is Phase 1 (decision 42), because every rotation breaks proofs today. The move procedure waits for self-hosting or a second org host.
+
+| Moves | Stays (host-private) |
 |---|---|
-| records, tombstones, committed approvals (`approvedBy`), acceptances, openings | pending writes, DPoP replay records, registrations and the notice feed, the inbox, register budgets, the commit key (sealed or KMS) |
+| the signed log (records, tombstones, committed approvals, openings) and the acceptances, which are self-verifying | pending writes, DPoP replay records, registrations and the notice feed, the inbox, register budgets, the commit key (sealed or KMS) |
 
 Party attributes no longer belong to any host, so they do not move (decision 45, below).
 
 1. The org names the new host as `#dimo_org_host` (`dimocli update --org-host`). From then on the old host refuses the org's writes with 409 `moved`, naming the new host. It keeps serving reads, the commit log, pending writes and proofs for 30 days. It also revokes every registration over the org with code `moved`, and dauth clients exchange again.
-2. `dimocli move --did <org>` pulls the log from the old host (`GET /orgs/:org/commits`, `org:admin`) and posts it to the new host as `POST /orgs/:org {import: true, log}`, paged. The new host verifies the whole log against the key schedule (decision 42), mints a new key, stores the log as is, and returns the key. It answers 409 for an org it already holds.
+2. `dimocli move --did <org>` pulls the log and the acceptances from the old host (`org:admin`) and posts them to the new host as `POST /orgs/:org {import: true, log, acceptances}`, paged. The new host verifies the whole log against the key schedule (decision 42), mints a new key, stores the log as is, and returns the key. It answers 409 for an org it already holds.
 3. The org publishes the new `#dimo_org` (`dimocli update --org-key`). The new host accepts writes once the DID names its key. Its first commit chains on the imported head.
 4. Pending writes are not carried over. Their authors resubmit them from the old host's listing.
 
@@ -209,7 +270,9 @@ Party attributes no longer belong to any host, so they do not move (decision 45,
 
 **What does not change.** At-URIs name the DID, not the host, so nothing that references a moved org's records changes. Finding a record's host through `#dimo_org_host` is the cross-host resolution in plan §7, which is still not designed.
 
-### Party attributes (decision 45)
+### Party attributes (decision 45, Phase 2)
+
+This waits for a second org host. Until then, the one host's table is the only table, and proofs carrying host-asserted party attributes is a known limitation.
 
 Today each host keeps a `parties` table, written by `ADMIN_DIDS` through `PUT /parties/:did` (plan decision E). A second host would hold a different table. Proofs carry the attributes as the host asserted them (`Proof.Parties`, `pkg/proof/proof.go:74`), with nothing behind them but the host's word.
 
@@ -227,17 +290,27 @@ Today each host keeps a `parties` table, written by `ADMIN_DIDS` through `PUT /p
 
 ## 9. dimo-node
 
-§20 has each node run a registry mirror and an org host. dimo-node deploys neither yet; its `applications/` has din, dq, dauth, the storage node and the CAs. When it does, these settings apply:
+**Phase 1.** dimo-node deploys dq and dauth today:
 
 | Service | Setting | Value |
 |---|---|---|
+| dq | `DIRECTORY_URL` | the central registry, until the node runs a mirror (§20) |
+| dq | `CONTROL_CACHE_TTL` | `5s` |
+| dauth | the live-ability token lifetime | `5m` |
+
+A NetworkPolicy lets dq reach the registry.
+
+**Phase 2.** §20 has each node run a registry mirror and an org host, and dimo-node deploys neither yet. When it does and the triggers fire:
+
+| Service | Setting | Value |
+|---|---|---|
+| dq | `DIRECTORY_URL` | the node's mirror |
 | did-directory (mirror) | `MIRROR_WAIT` | `4s` |
-| org host | `DIRECTORY_URL` | the node's mirror, now also followed for control ops (§4.3) |
 | org host | `PARTY_DID` | the network's party org (§8); replaces `ADMIN_DIDS` |
 | dauth | `REVOCATION_LISTEN` | cluster-internal address for `/revoked` |
 | dq | `REVOCATION_FEED_URL`, `REVOCATION_MAX_LAG` | dauth's internal URL, `60s` |
 
-A NetworkPolicy lets dq reach dauth's internal port. Ingress read timeouts on the long-poll routes must exceed 30 seconds; nginx's default of 60 seconds is enough.
+Ingress read timeouts on the long-poll routes must exceed 30 seconds. nginx's default of 60 seconds is enough.
 
 ## 10. Not taken
 
@@ -249,28 +322,27 @@ A NetworkPolicy lets dq reach dauth's internal port. Ingress read timeouts on th
 
 ## 11. Sequence
 
-Each step ends with something runnable.
+**Phase 1.** Each step ends with something runnable.
 
 1. **Design spec corrections** (§2, §6.2). Done with this spec.
-2. **Long-poll on `/export`, and `MIRROR_WAIT`.** Tests: a mirror applies a new op within 100 ms of its commit; freshness holds at one request per `wait`; an upstream that ignores `wait` behaves as today.
-3. **Key schedule** in `pkg/repo` and `pkg/proof`. Test: a proof across a `#dimo_org` rotation verifies with the host down.
-4. **Registrations, read-set keys, re-evaluation, `/notices` and the registry follow** on the org host. Tests: the table in §4.7, plus the resolver-coverage test (§4.2).
-5. **dauth and dq**, in their repositories. Test: a renter queries dq, the return is synced, and the next query is refused with `token_revoked` before the token expires.
-6. **Acceptance.** Tests: a grant with `terms` parks, the renter accepts, and the grant commits; the proof carries the acceptance and it verifies; a forged or stale signature is refused.
-7. **Inbox, and the two notice kinds.** Tests: an owner revokes a consumer lien and the notice reaches the lender's inbox; `acceptance-requested` arrives.
-8. **Party repository.** Tests: a second host reads the same operator flag as the first; withdrawing operator status revokes a lienholder's token; a proof's party records verify against `PARTY_DID`'s key; setting `operator: true` parks for a second approval.
-9. **Host moves.** Test: the demo runs two hosts and the org moves; old proofs still verify; the old host refuses writes and revokes registrations.
-10. **`scripts/demo.sh`** gains the revocation, acceptance, party and move steps. dimo-node gains the §9 settings when it deploys §20's services.
+2. **Key schedule** in `pkg/repo` and `pkg/proof` (decision 42). Test: a proof across a `#dimo_org` rotation verifies with the host down.
+3. **`era` in the `/authorize` answer** (host). Test: the answer carries the era at the host clock, including after a `revoke-since`.
+4. **dauth:** `era` on each grant, and 5-minute live tokens. **dq:** the era check, the no-answer rule and its metrics, in their repositories, deployed in the §3.2 rollout order.
+5. **`scripts/demo.sh`:** after the sale, the insurer's pre-sale token and the seller's controller token are both refused with `token_stale` on their next query.
+
+**Phase 2**, each item on its trigger (§3.3): long-poll; registrations, re-evaluation and `/notices`, then dauth's and dq's feeds; acceptance; inbox; party repository; host moves. The tests listed in §4.7, §6, §7 and §8 come with each item.
 
 ## 12. Open
 
-1. ~~**Historical token lifetime.**~~ **Settled 2026-12-02 (decision 43):** keep 2 hours, and revisit with real feed-lag data once step 5 ships.
+1. ~~**Historical token lifetime.**~~ **Settled 2026-12-02 (decision 43):** history keeps 2 hours. Live abilities were revised the same day to 5 minutes, once push moved to Phase 2.
 2. ~~**dq's staleness rule.**~~ **Settled 2026-12-02 (decision 44):** `REVOCATION_MAX_LAG` of 60 seconds, fail closed for live abilities and fail open for history.
-3. ~~**Party attributes across hosts.**~~ **Settled 2026-12-02 (decision 45):** DIMO-signed records in one public party repository that every host follows (§8).
+3. ~~**Party attributes across hosts.**~~ **Settled 2026-12-02 (decision 45):** DIMO-signed records in one public party repository that every host follows (§8). Revised the same day to Phase 2: build it with the second host.
 4. **Cross-host chains.** The host that answers `/authorize` would register with every host whose records the chain read. This depends on plan §7.
 5. **Notices on validity end.** Should the host send `expired`? v1 sends nothing.
 6. **Org acceptance ability.** Is `org:admin` right, or does it need a new `terms:accept`?
 7. **Withdrawing an acceptance.** v1 does not allow it.
+8. **The residual we accept.** After a grant is revoked without a sale, its history token keeps reading the grant's windows for up to 2 hours (§3.1). Ask the first fleet customers whether that is acceptable. A "no" is the trigger for §4.
+9. **dq's control reads at fleet scale.** Phase 1 does one cached control read per subject. That is fine one car at a time, which is all v1 serves (decision 15). The deferred fleet query will need a batch read, or the era carried on the coverage reference.
 
 ## Sources
 
