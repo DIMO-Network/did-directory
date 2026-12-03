@@ -49,13 +49,13 @@ The first draft built all five items at once. That is about six new pieces of in
 | After a sale, the seller's controller token (decision 30) minted before the sale still reads the sold car's data. Once a service executes commands under dauth tokens, it would still send them too. | up to 2 h for data; commands: none yet, because no service executes `command:*` under a dauth token | The same era check, in dq now and in the command service when one is built. |
 | After a return, the renter's unlock token still works. After a pickup, the operator's command token still works during custody. A departed member's tokens still work. | up to 15 min, once a service executes live abilities | Live tokens last 5 minutes. |
 | A grant is tombstoned without a sale: an insurer's contract ends, say. Its history token keeps reading data in the grant's windows, including data recorded after the revocation. | up to 2 h | None in Phase 1; this is the residual we accept. Pushed revocation (§4) is the fix, and a customer objecting to it is the trigger. |
-| A proof whose commits predate a `#dimo_org` rotation does not verify (`pkg/proof/anchors.go:28-30`). | every rotation | Verify each commit against the key in force when it was made. |
+| A proof whose commits predate a `#dimo_org` rotation does not verify (`pkg/proof/anchors.go:28-30`). | every rotation | Verify each commit against the key in force when it was made, once the boundary is anchored (decision 42, blocked). |
 
 The era check plus 5-minute live tokens cover the high-harm cases at a small fraction of the push engine's cost. They add no new stateful service, and the push engine (§4) stays available if they turn out not to be enough. Everything else waits for a concrete trigger (§3.3).
 
 ### 3.2 Phase 1: build now
 
-1. **Commit keys by period (decision 42).** `repo.VerifyLog` and `proof.DirectoryAnchors` take a key schedule built from the registry's audit log (§8, "Key schedule"). Size: small, did-directory only. The host has no rotation path today: an org keeps the key it registered with (`internal/orghost/keys.go`), so a rotation today follows a compromise or comes from a self-hosted org. The schedule makes those rotations safe for proofs. It needs the boundary rule in §8.
+1. **Commit keys by period (decision 42): blocked, out of Phase 1 since 2026-12-03.** A schedule keyed on `committedAt` lets whoever holds a retired key forge a commit, date it inside that key's period, and have it verify (§8, "Forgery"). The host has no rotation path today: an org keeps the key it registered with (`internal/orghost/keys.go`), so a rotation today follows a compromise. Today every old-key commit then fails against the directory. That is the safe failure for a compromise, and the schedule would replace it with a forgeable one. It was built and pulled out of #40; the code is on `feat/key-schedule`. It waits for a rotation boundary anchored to something the old key cannot assert, which is a registry format change (§8).
 2. **Era-bound tokens (decision 46).**
    - **Host.** The `/authorize` answer (`AuthorizeResponse`, `internal/orghost/authorize.go`) gains `era`: `state.EraAt(at).Number`, the era in force at the evaluation time, taken from the same control state the evaluation read. Every path reaches the chain's root, which reads control state (`pkg/delegation/evaluate.go`, `root`), so this adds no read. With no era in force (the DID is deactivated), the answer carries no `era`, and dq refuses the grant as it refuses any grant of a deactivated DID.
    - **Which era.** The host and dq both use `EraAt`, never `State.Current()`. A transfer's `effectiveAt` may lie up to 5 minutes ahead of the registry clock (`did.MaxClockSkew`). In that window `Current()` already names the buyer's era while the seller still holds the car, so dq would refuse every token for the car, the seller's included.
@@ -105,7 +105,7 @@ Numbered after the design spec's decision 31. Phase 1 decisions move into its de
 | 39 | **One acceptance per (grantor, grantee, terms).** | Phase 2 | A renter accepts the rental contract once. |
 | 40 | **Notices are signed hints, accepted only from a sender with a relationship to the recipient.** | Phase 2, revised | The signature alone would let any registered org write to any inbox. |
 | 41 | **A host move carries the signed log and the detached acceptances, nothing else.** | Phase 2 | This matches Atmosphere Groups, whose host-private state does not migrate. |
-| 42 | **A commit verifies against the key in force when it was made.** | Phase 1 | Every rotation of `#dimo_org` breaks proof verification today. |
+| 42 | **A commit verifies against the key in force when it was made.** | Blocked, 2026-12-03 | Every rotation of `#dimo_org` breaks proof verification today. But `committedAt` is the signer's own word, so choosing the key by it lets a stolen retired key forge backdated commits (§8, "Forgery"). It needs an anchored boundary first. |
 | 43 | **Live tokens last 5 minutes, history tokens 2 hours.** | Phase 1. Revised 2026-12-02 from 15 minutes, once push moved to Phase 2. | Spaces' answer: short expiry is the primary revocation mechanism. Commands are rare, so the extra exchanges are cheap. History keeps 2 hours: the era check covers the case that leaks another party's data. The residual is a revoked grantee reading its own former grant's windows for up to 2 hours (§3.1). |
 | 44 | **When dq cannot read control state, it serves nothing past the last state it confirmed.** It clips each grant's windows at its last successful read, refuses the rest with 503 `control_unavailable`, and refuses a vehicle it never read. A stale revocation list in Phase 2 (`REVOCATION_MAX_LAG`, 60 seconds) falls back to expiry (decision 37). A service that executes live abilities refuses them while either is stale. | Phase 1. Revised 2026-12-03 from "refuse live, serve history". | Every dq read is history, latest values included, and an open-ended window is exactly what leaks after a sale. Serving history unchecked would reopen that leak for as long as the registry is down. Clipping at the last confirmed read keeps every answer one the registry backed. |
 | 45 | **Party attributes are DIMO-signed records in one public repository that every host reads** (§8). | Phase 2. Revised 2026-12-02 from settled. | It only matters with a second host. Until then, proofs carry party attributes on the host's word, a known limitation. |
@@ -258,7 +258,7 @@ At: <signedAt, RFC 3339 UTC>
 
 ## 8. Host moves (Phase 2, except the key schedule)
 
-The key schedule below is Phase 1 (decision 42), because every rotation breaks proofs today. The move procedure waits for self-hosting or a second org host.
+The key schedule below (decision 42) is blocked until its rotation boundary is anchored ("Forgery" below). The move procedure waits for self-hosting or a second org host.
 
 | Moves | Stays (host-private) |
 |---|---|
@@ -273,7 +273,12 @@ Party attributes no longer belong to any host, so they do not move (decision 45,
 
 **Key schedule.** `repo.VerifyLog(did, log, keys)` takes `[]KeyPeriod{Key, From}` in place of today's single `key string`, built from the registry's `/:did/log/audit` for the org DID (`client.AuditLog`). `From` is the `createdAt` at which the registry accepted the operation that published the key. Each commit verifies against the key in force at its `committedAt`. `Anchors.Keys` (`pkg/proof`) changes from one key per org to a schedule per org, which `DirectoryAnchors` builds from the audit log. `Proof.Keys`, the keys the host asserts in the bundle, stays one per org: the host cannot rotate an org's key, so it only ever signs with one.
 
-**Rotation boundary.** A commit signed with the old key after the registry accepted the new one would fail the schedule. So the host stops committing for the org when it mints the new key. It resumes only after the registry has accepted the update naming the new key and the host clock has passed that operation's `createdAt`. No commit then straddles the boundary. `proof.DirectoryAnchors` builds the same schedule, which removes the limitation noted at `pkg/proof/anchors.go:28-30` for ordinary rotations too. `committedAt` is witnessed by the host, so a host that still holds a retired key could backdate a commit into that key's period. That is the same trust we place in hosts today. Checkpointing the log head in the registry (§20, "Deferred") would close it.
+**Rotation boundary.** A commit signed with the old key after the registry accepted the new one would fail the schedule. So the host stops committing for the org when it mints the new key. It resumes only after the registry has accepted the update naming the new key and the host clock has passed that operation's `createdAt`. No commit then straddles the boundary. `proof.DirectoryAnchors` builds the same schedule, which removes the limitation noted at `pkg/proof/anchors.go:28-30` for ordinary rotations too. 
+
+**Forgery.** `committedAt` is written by the signer. Whoever holds a retired key can sign a commit, date it inside that key's period, and it verifies. That is no longer only the host we already trust: after a compromise, it is the attacker who stole the key. A proof bundle carries a subset of commits, not the hash chain, so requiring timestamps to increase does not stop it. The schedule needs one of these first, and each changes the registry's operation format:
+
+- **An anchored boundary.** The rotation operation names the last commit the old key signed (seq and CID). A proof carries the hash chain from each old-key commit up to that commit, or an inclusion proof once the log is an MST. This is the log-head checkpoint of §20, "Deferred".
+- **A compromise flag.** The rotation operation says whether the old key was compromised. If it was, nothing the old key signed verifies, as today. If it wasn't, the schedule applies, and the risk that remains is a later leak of a key retired as safe.
 
 **What does not change.** At-URIs name the DID, not the host, so nothing that references a moved org's records changes. Finding a record's host through `#dimo_org_host` is the cross-host resolution in plan §7, which is still not designed.
 
@@ -333,7 +338,7 @@ Ingress read timeouts on the long-poll routes must exceed 30 seconds. nginx's de
 **Phase 1.** Each step ends with something runnable.
 
 1. **Design spec corrections** (§2, §6.2). Done with this spec.
-2. **Key schedule** in `pkg/repo` and `pkg/proof` (decision 42). Test: a proof across a `#dimo_org` rotation verifies with the host down.
+2. ~~**Key schedule** in `pkg/repo` and `pkg/proof` (decision 42).~~ Blocked, see §3.2. The era step below does not depend on it.
 3. **`era` in the `/authorize` answer** (host). Test: the answer carries the era at the host clock, including after a `revoke-since`.
 4. **dauth:** `era` on each grant, and 5-minute live tokens. **dq:** the era check, the no-answer rule and its metrics, in their repositories, deployed in the §3.2 rollout order.
 5. **`scripts/demo.sh`:** after the sale, the insurer's pre-sale token and the seller's controller token are both refused with `token_stale` on their next query.
