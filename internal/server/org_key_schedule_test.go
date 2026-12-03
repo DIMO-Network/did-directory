@@ -49,7 +49,7 @@ func TestDirectoryAnchorsFollowOrgKeyRotation(t *testing.T) {
 		Type: did.OpTypeCreate, RotationKeys: []string{rootDIDKey},
 		VerificationMethods: map[string]string{"dimo_org": after},
 		AlsoKnownAs:         []string{}, Services: map[string]did.Service{},
-		Prev:                &head,
+		Prev: &head,
 	})
 	status, body = f.submit(org, rotation)
 	require.Equal(t, http.StatusOK, status, body)
