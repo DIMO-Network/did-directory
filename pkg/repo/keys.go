@@ -14,6 +14,14 @@ type KeyPeriod struct {
 // A commit verifies against the key in force at its committedAt, so rotating
 // the key does not invalidate the commits the old one signed (spec 2026-12-02
 // decision 42).
+//
+// committedAt is the signer's own word, so whoever holds a retired key can
+// still sign a commit dated inside that key's period and have it verify. That
+// is accepted: such a commit enters no host's store, so it reaches proofs and
+// VerifyLog only, never /authorize; and a grant it forges covers only the eras
+// the org itself controlled, never a later owner's. A checkpoint commit under
+// the new key naming the old key's last commit would close it (spec §8,
+// "Forgery").
 type KeySchedule []KeyPeriod
 
 // SingleKey is a schedule of one key, in force at any time: what a verifier

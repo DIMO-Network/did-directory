@@ -13,6 +13,7 @@ import (
 	"github.com/DIMO-Network/did-directory/internal/did"
 	"github.com/DIMO-Network/did-directory/pkg/control"
 	"github.com/DIMO-Network/did-directory/pkg/delegation"
+	"github.com/DIMO-Network/did-directory/pkg/odrl"
 	"github.com/DIMO-Network/did-directory/pkg/repo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -112,4 +113,74 @@ func TestProofAcrossKeyRotation(t *testing.T) {
 	dir.logs[org] = []json.RawMessage{published(t, org, "", day(1))}
 	_, err = DirectoryAnchors(ctx, dir, p)
 	assert.ErrorContains(t, err, "publishes no #dimo_org key")
+}
+
+// A retired key can still sign a commit dated inside its own period, and the
+// schedule accepts it: committedAt is the signer's word. What that buys is
+// bounded by control, not by the key. The org rotates on day 3 and sells the
+// car on day 10; whoever kept the old key forges, afterwards, a day-2 grant of
+// the car to themselves. It verifies, and covers the org's own era only.
+func TestRetiredKeyForgeryStopsAtControl(t *testing.T) {
+	const thief = "did:dimo:thief"
+	f := newFixture(t)
+	ctx := context.Background()
+	stolen, old := f.log.signer, f.log.key
+	rotated := f.log.rotate()
+
+	sold := *f.state
+	sold.Eras = []control.Era{f.state.Eras[0], {Number: 1, Start: tp(day(10)), Commitment: "buyer"}}
+	sold.Eras[0].End = tp(day(10))
+
+	// A fork of the org's log at seq 3, chained onto the genuine opening and
+	// role, which anyone who has seen a proof for this car holds.
+	grant := delegation.Record{
+		Type: delegation.TypeDelegation, From: org, To: thief, Covers: delegation.Covers{Vehicle: car},
+		Abilities:  []string{"events:read"},
+		DataWindow: delegation.Window{From: tp(day(1))},
+		Validity:   delegation.Window{From: tp(day(2))},
+		Redelegate: delegation.Redelegate{Mode: delegation.RedelegateNone}, CreatedAt: day(2),
+	}
+	genuine := f.log.all[:2]
+	c := repo.Committed{Commit: repo.Commit{
+		DID: org, Seq: 3, Prev: genuine[1].CID, Rev: repo.NewTID(), Op: repo.OpCreate,
+		Collection: delegation.CollectionDelegation, RKey: "thief", CommittedBy: staff, CommittedAt: day(2),
+	}}
+	raw, err := odrl.Marshal(&grant, c.URI())
+	require.NoError(t, err)
+	c.Record, err = repo.CanonicalRecord(raw)
+	require.NoError(t, err)
+	require.NoError(t, repo.Sign(ctx, stolen, &c.Commit))
+	c.CID, err = c.Commit.CID()
+	require.NoError(t, err)
+
+	p := &Proof{
+		Delegation: c.URI(), Vehicle: car, At: day(30),
+		Keys:    map[string]string{org: old},
+		Commits: append(append([]repo.Committed(nil), genuine...), c),
+		Control: &sold,
+		Parties: map[string]Party{org: {Kind: KindOrg, Operator: true}, thief: {Kind: KindOrg}},
+	}
+	dir := &auditDirectory{state: &sold, logs: map[string][]json.RawMessage{org: {
+		published(t, org, old, day(1).Add(-time.Hour)),
+		published(t, org, rotated, day(3)),
+	}}}
+	anchors, err := DirectoryAnchors(ctx, dir, p)
+	require.NoError(t, err)
+
+	cov, err := Evaluate(ctx, p, anchors)
+	require.NoError(t, err, "the backdated forgery verifies")
+	w := cov.Historical["events:read"]
+	assert.True(t, w.Contains(day(9)), "the org's own era")
+	assert.False(t, w.Contains(day(10)), "nothing of the buyer's")
+	assert.Empty(t, cov.Live)
+
+	// Dated after the rotation, the old key signs nothing that verifies.
+	late := c
+	late.CommittedAt, late.Sig = day(4), ""
+	require.NoError(t, repo.Sign(ctx, stolen, &late.Commit))
+	late.CID, err = late.Commit.CID()
+	require.NoError(t, err)
+	p.Commits[2] = late
+	_, err = Evaluate(ctx, p, anchors)
+	assert.ErrorIs(t, err, ErrInvalid)
 }

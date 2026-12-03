@@ -126,7 +126,9 @@ func (p Party) Delegation() delegation.Party {
 type Anchors struct {
 	// Keys maps org DID to its #dimo_org keys over time. Each commit verifies
 	// against the key in force at its committedAt, so a rotation does not
-	// invalidate what the old key signed (spec 2026-12-02 decision 42).
+	// invalidate what the old key signed (spec 2026-12-02 decision 42). A
+	// retired key can still sign backdated commits; repo.KeySchedule says why
+	// that is accepted.
 	Keys map[string]repo.KeySchedule
 	// Control is the vehicle's era log.
 	Control *control.State
