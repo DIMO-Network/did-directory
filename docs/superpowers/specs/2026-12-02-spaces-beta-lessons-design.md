@@ -14,7 +14,7 @@ The Spaces beta confirms §2 of the design spec. Spaces is not our permission mo
 | # | Problem today | What Spaces or Atmosphere Groups does | What we build | Where |
 |---|---|---|---|---|
 | 1 | A revoked grant's tokens stay valid until they expire: 15 minutes for live abilities, 2 hours for history. Nothing tells dq. After a sale, a token minted before the sale with an open-ended window reads the new owner's data until it expires. | Short credentials, plus the authority pushes revoked credential ids (`notifyCredentialsRevoked`). Hosts keep each id for the credential's maximum lifetime. | dauth registers each token's `jti` when it calls `/authorize`. The host re-evaluates the registrations that a commit or a control change touches, and publishes the `jti`s whose coverage shrank. dq refuses them. | org host, dauth, dq |
-| 2 | Mirrors poll `/export` every second, so load grows with every node. `ORG_COVERAGE` is planned as a NATS stream, which does not leave a node. | A notice only says "this changed". The receiver pulls the data from its source and verifies it. | Long-poll (`?after=&wait=`) on `/export`, on the commit log and on every new feed in this spec. Connections are outbound only, so a node behind NAT works. | did-directory, org host |
+| 2 | Nothing says how org commits, revocations and notices reach other services and other nodes. `ORG_COVERAGE` is planned as a NATS stream inside DIMO's cluster. | A notice only says "this changed". The receiver pulls the data from its source and verifies it. | NATS JetStream for every service-to-service feed, in the cloud and in the single binary. Streams carry signed commits, and receivers verify them as a mirror does. Nodes join as leaf nodes that dial out, so a node behind NAT works. | org host, dauth, dq, dimo-node |
 | 3 | Grantee countersignature (decision 3) is not built. | Membership has two sides: the group writes `membership` and the member writes `confirmation`. | A detached acceptance signed by the grantee's own key, stored by the grantor's host beside its grants. A grant with `terms` waits for it. | org host, `pkg/proof`, dimocli |
 | 4 | Lender notification (decision 1) and the dissolve notice (§2) are not built. | In Atmosphere Groups, each user hosts an `inbox` space that any group may write an invite to and only the user reads. | An inbox per DID on an org host, written with notices signed by the sender's `#dimo_org` key. | org host, DID document |
 | 5 | Nothing says what moves when an org changes host. A proof whose commits predate a `#dimo_org` rotation does not verify (`pkg/proof/anchors.go:28`). | The signed group state migrates. Join requests, the moderation queue and OAuth sessions stay behind. | The new host imports the signed log, and each commit is verified against the key in force when it was made. Everything else stays behind. | org host, `pkg/repo`, `pkg/proof` |
@@ -83,7 +83,7 @@ The designs in §4–§8 stay as written and are built only when their trigger f
 | Item | Build when | Design |
 |---|---|---|
 | Pushed revocation by token id | A customer or regulator needs revocation of something other than control (a tombstoned grant, a role, custody) faster than 5 minutes for live abilities or 2 hours for history. Or 5-minute live tokens push exchange load past budget. | §4 |
-| Long-poll | The first Phase 2 feed is built, or mirrors' polling shows in the registry's load. Today a quiet `/export?after=head` is one index lookup a second per mirror. | §5 |
+| NATS feeds | The first Phase 2 feed is built. | §5 |
 | Acceptance | Legal requires countersignature, and the booking apps can collect a signature at booking. Turning it on before then parks every booking grant that carries `terms`. | §6 |
 | Inbox | The first consumer lien or other `revocableBy: either` grant with a lender goes live (decision 1). | §7 |
 | Host moves | Self-hosting, or a second org host. | §8 |
@@ -99,7 +99,7 @@ Numbered after the design spec's decision 31. Phase 1 decisions move into its de
 | 33 | **A registration holds everything its evaluation read.** | Phase 2 | Coverage depends on more than the chain. A member's role is not in `Coverage.Chain` (`useRole` adds nothing to it), and memberships, custody, exclusive holds and control all change coverage. |
 | 34 | **Revoke only when coverage shrinks.** | Phase 2 | The booking SDK recommits every live grant on every sync. Revoking on any touch would end every renter's token at each sync. |
 | 35 | **Control changes count.** | Replaced by 46 in Phase 1 | The era check closes the post-sale leak without the host following the registry. |
-| 36 | **Long-poll, never callbacks.** | Phase 2 | Nodes may run behind NAT. Spaces uses callbacks to a public endpoint, and we deliberately do not. |
+| 36 | **Feeds are NATS JetStream streams that receivers dial out to, never callbacks. NATS carries; it does not vouch.** What crosses a host is signed, and the receiver verifies it. | Phase 2. Revised 2026-12-03 from long-poll. | Every install already runs NATS (dimo-node runs JetStream for din), and the single binary embeds it, so one transport serves the cloud's pods and a node alike. A leaf node dials out, so NAT is no obstacle. Spaces uses callbacks to a public endpoint, and we deliberately do not. Signed commits on the stream keep the mirror's rule: verify, don't trust the pipe. |
 | 37 | **Expiry stays the guarantee; push is the fast path.** | Phase 2 | A missed notice costs no more than the lifetime. |
 | 38 | **An acceptance is a detached signature by the grantee, stored beside the grant, not a repository record.** | Phase 2, revised | Every repository write stays an act of its org, committed by a member through the write checks. A grantee-written record committed under the grantor's key would open a non-member write path into every repository. A detached signature is self-verifying, so it needs no commit. |
 | 39 | **One acceptance per (grantor, grantee, terms).** | Phase 2 | A renter accepts the rental contract once. |
@@ -165,29 +165,29 @@ Coverage that widens revokes nothing. A resolver error is retried for up to 60 s
 
 ### 4.4 The notice feed
 
-`GET /notices?after=<seq>&wait=<s>` serves `ISSUER_DIDS`, needs the `read` scope, and shows each issuer only its own lines. It answers JSON lines, with the head in `X-Notice-Seq`:
+The host publishes each notice on its `ORG_NOTICES` stream under `notices.<issuerSuffix>` (§5). Only the issuer's own NATS account may read its subject, so each issuer sees only its own lines. A line:
 
 ```json
 {"seq": 41, "kind": "revoked", "jti": "9c1f…", "exp": "2026-12-02T17:00:00Z", "at": "2026-12-02T15:12:03Z", "code": "not_covered", "cause": "at://did:dimo:avis…/network.dimo.org.custody/b-123:2026-12-02T09:00:00Z"}
 ```
 
-`code` reuses the `/authorize` codes and adds `unavailable` (§4.3) and `moved` (§8). `cause` names the commit that set off the re-evaluation. The host keeps each line until its `exp` plus 5 minutes. An `after` below the oldest line still held answers 410, and the issuer must then treat every live registration on this host as revoked.
+`code` reuses the `/authorize` codes and adds `unavailable` (§4.3) and `moved` (§8). `cause` names the commit that set off the re-evaluation. The stream keeps each line for 2 hours 10 minutes, past the `exp` of any token it names. A consumer whose position falls below the stream's first sequence must treat every live registration on this host as revoked.
 
 ### 4.5 dauth (in its repository)
 
 - Access tokens already carry a random `jti` (a UUID v4) and an `iat` (`internal/exchange/handler.go`).
 - `/exchange` sends `register: {jti, exp}` with every `/authorize` call. If the host refuses the registration, the exchange fails, so no unregistered token is minted (no compatibility, decision 17).
-- dauth follows `/notices` on every host where it holds a live registration: one long-poll loop per host, a persisted cursor, and the 410 rule.
-- dauth serves the node's revocation list on its cluster-internal port as `GET /revoked?after=&wait=`. Each line is either `{seq, jti, exp}` or an operator entry `{seq, jkt, until}`. The operator entry is §11.2's emergency kill, the denylisting of affected `jkt` values. Each entry is kept until its `exp` or `until`. How dauth replicas share the list is dauth's choice.
+- dauth follows `notices.<issuerSuffix>` with a durable JetStream consumer, which holds its position across restarts and is shared by its replicas. It applies the first-sequence rule (§4.4).
+- dauth publishes the node's revocation list on the node's `TOKEN_REVOCATIONS` stream, subject `revoked.<issuerSuffix>`. Each message is either `{jti, exp}` or an operator entry `{jkt, until}`. The operator entry is §11.2's emergency kill, the denylisting of affected `jkt` values. The stream keeps messages for 2 hours 10 minutes, so no entry outlives the tokens it can name.
 
 ### 4.6 dq (in its repository)
 
-- dq follows dauth's `/revoked` by long-poll. It refuses a token whose `jti` or `cnf.jkt` is listed with 401 `token_revoked`, on HTTP and on the gRPC fetch port.
+- dq reads `TOKEN_REVOCATIONS` from the start of the stream on boot, then follows it. It refuses a token whose `jti` or `cnf.jkt` is listed with 401 `token_revoked`, on HTTP and on the gRPC fetch port.
 - When dq has not heard from the list within `REVOCATION_MAX_LAG` (60 seconds, decision 44), it falls back to expiry: it keeps serving, and counts and alerts. dq serves no live abilities; a service that does refuses them with 503 while the list is stale.
 
 ### 4.7 What this bounds
 
-When the feeds are healthy, revocation lag is the commit, plus re-evaluation, plus two long-poll hops: seconds. For a missed notice it is the token's expiry, as today. These cases become tests:
+When the feeds are healthy, revocation lag is the commit, plus re-evaluation, plus two stream hops: seconds. For a missed notice it is the token's expiry, as today. These cases become tests:
 
 | Event | Token revoked | Code |
 |---|---|---|
@@ -197,15 +197,26 @@ When the feeds are healthy, revocation lag is the commit, plus re-evaluation, pl
 | A member leaves: their role is tombstoned | every token the member minted through that role | `unauthorized` |
 | Booking re-sync with nothing changed | none | |
 
-## 5. Long-poll sync (Phase 2)
+## 5. Feeds over NATS JetStream (Phase 2)
 
-Not needed for Phase 1. Mirrors keep polling once a second until a trigger in §3.3 fires.
+Not needed for Phase 1.
 
-These routes take `wait` (seconds, at most 25): `GET /export` (did-directory), `GET /orgs/:org/commits`, `GET /notices`, `GET /inbox` and `GET /orgs/:org/inbox` (org host), and `GET /revoked` (dauth). When nothing lies past `after`, the request is held until something does or `wait` runs out. The answer is then whatever exists, possibly nothing, with the head header. Appends signal waiting requests in-process. With Postgres and several replicas, a `LISTEN/NOTIFY` per feed does the signalling, and the handler re-checks every second as a floor.
+Every service-to-service feed in this spec is a NATS JetStream stream, as the design spec's §11.2 planned for `ORG_COVERAGE`. The cloud runs a NATS cluster, and a single-binary install runs an embedded `nats-server` with JetStream. dimo-node already runs JetStream for din. Subjects and payloads are the same everywhere.
 
-**Mirror.** `MIRROR_WAIT` (default 4 seconds) must be shorter than `MIRROR_MAX_LAG`. Every answer confirms freshness, so a quiet mirror makes one request per `wait` instead of one per second, and a new op arrives at once. `MIRROR_POLL_INTERVAL` becomes the retry pace. An upstream that ignores `wait` answers at once, and the mirror then waits `MIRROR_POLL_INTERVAL` as it does today. Chained mirrors serve `wait` too, signalled from `Store.Replicate`.
+| Stream | Subjects | Publisher | Payload | Kept |
+|---|---|---|---|---|
+| `ORG_COVERAGE` | `coverage.<orgSuffix>.<collection>` | org host, after each commit | the signed commit, byte for byte as `GET /orgs/:org/commits` serves it | 7 days |
+| `ORG_NOTICES` | `notices.<issuerSuffix>` | org host, after re-evaluation (§4.3) | a notice line (§4.4) | 2 hours 10 minutes |
+| `TOKEN_REVOCATIONS` | `revoked.<issuerSuffix>` | dauth | `{jti, exp}` or `{jkt, until}` (§4.5) | 2 hours 10 minutes |
 
-**Org commits.** When the coverage index (§11.2, deferred) is built, it follows `GET /orgs/:org/commits?wait=` rather than a NATS stream. A backup or read replica of an org's repository follows the same route under `org:admin`.
+- **NATS carries; it does not vouch.** `ORG_COVERAGE` carries commits as the org signed them. A consumer verifies each one against the org's `#dimo_org` keys (decision 42). When it follows all of an org's subjects (`coverage.<orgSuffix>.>`), it also checks that seq is unbroken, as a mirror checks the registry. A gap, or history older than the stream keeps, is filled from `GET /orgs/:org/commits?after=`. That route stays for fresh consumers, backups (`org:admin`), and anyone outside NATS. The host's store, not the stream, is the source of truth.
+- **Notices and revocations are revoke-only.** A forged one can only end a token early, so they carry no signature. Publish permissions per NATS account are enough: only a host's account publishes `notices.>` for its issuers, and only dauth's account publishes `revoked.>` on its node.
+- **Nodes dial out.** A node's NATS joins DIMO's hub as a leaf node. The connection is outbound, so a node behind NAT works, and nothing calls back into it (decision 36). Each node is its own JetStream domain and sources from the hub only the subjects its account may read: its issuers' `notices` and the `coverage` of the orgs it serves. A self-hosted org host joins the same way, and the hub sources its `ORG_COVERAGE` subjects.
+- **Within one install**, dauth's revocations reach dq on the local NATS with no hop through the hub.
+
+**Registry mirrors** keep polling `/export` once a second, as built (`internal/mirror`). A quiet `/export?after=head` is one index lookup a second per mirror. If that load ever shows, the registry publishes its operations on the identity firehose (`IDENTITY_OPS`) and mirrors follow it, verifying each operation as they do today.
+
+**Inbox reads** stay on HTTP (`GET /inbox?after=`, §7). Its readers are DID holders' apps, not services on NATS.
 
 ## 6. Acceptance (decision 3, Phase 2)
 
@@ -246,7 +257,7 @@ At: <signedAt, RFC 3339 UTC>
 
 - **Where.** A DID document may name its inbox with a `dimo_inbox` service (type `DimoInbox`). If it does not, the inbox is the `dimo_org_host`. If there is none, it is `DEFAULT_INBOX_URL`, the DIMO-run host. `dimocli update --inbox` sets the service.
 - **Write.** `POST /inbox/:did` takes a notice JWT signed by the sender org's `#dimo_org` key. Its header has `typ: dimo-notice+jwt`. Its claims are `iss` (the sender DID), `aud` (the recipient DID), `jti`, `iat`, `kind`, `subject` and an optional `via`. The signature is the authentication. The host verifies it against `iss`'s DID document, drops a repeated `jti`, and rate-limits per `iss`. It also requires a relationship (decision 40): `iss` must hold, on this host, a delegation or pending write naming the recipient, or be the `via` of one. Registering an org is cheap, so a valid signature alone would let anyone fill anyone's inbox. In v1 every write is local to the one host.
-- **Read.** `GET /inbox?after=&wait=` serves the caller (`read` scope). `GET /orgs/:org/inbox` serves members holding `org:admin`. Lines carry the JWT as received, so the recipient can verify it again. Notices are kept 30 days.
+- **Read.** `GET /inbox?after=` serves the caller (`read` scope). `GET /orgs/:org/inbox` serves members holding `org:admin`. Lines carry the JWT as received, so the recipient can verify it again. Notices are kept 30 days.
 - **Kinds, v1:**
 
 | Kind | Sent when | To | Subject |
@@ -305,7 +316,7 @@ Today each host keeps a `parties` table, written by `ADMIN_DIDS` through `PUT /p
 
   A DID with no record gets today's defaults.
 - **Who writes.** DIMO staff, as members of that org holding a role with a new ability, `party:write`. A write that sets `operator: true` needs a second approval, because operator status is what allows an irrevocable lien (decision 1). `PUT /parties/:did`, the `parties` table and `ADMIN_DIDS` are removed (no compatibility, decision 17). `GET /parties/:did` stays, answered from the host's copy.
-- **Who reads.** Any signed-in caller may read the party repository's records and commit log; it is the one public repository. Every host follows its commit log by long-poll (`GET /orgs/<PARTY_DID>/commits?wait=`), verifies each commit, and keeps a copy that `Resolver.Party` reads. A party commit touches `party <did>` (§4.2), so a withdrawn operator status revokes the tokens that depended on it.
+- **Who reads.** Any signed-in caller may read the party repository's records and commit log; it is the one public repository. Every host follows its commits on `ORG_COVERAGE` (`coverage.<partySuffix>.>`, §5), verifies each commit, and keeps a copy that `Resolver.Party` reads. A party commit touches `party <did>` (§4.2), so a withdrawn operator status revokes the tokens that depended on it.
 - **Proofs.** A proof carries each party record with its commit, and `pkg/proof.Verify` checks the commit against `PARTY_DID`'s `#dimo_org` key. Operator status in a proof becomes DIMO's signed word instead of the host's.
 - **Privacy.** A public log lists every classified DID with its kind. The registry already lists every DID, and an org's document already shows `#dimo_org`, so the new public fact is mostly the operator flag, which is meant to be checkable.
 
@@ -327,18 +338,17 @@ Nothing restricts dq's outbound traffic, so reaching the registry needs no Netwo
 | Service | Setting | Value |
 |---|---|---|
 | dq | `DIRECTORY_URL` | the node's mirror |
-| did-directory (mirror) | `MIRROR_WAIT` | `4s` |
 | org host | `PARTY_DID` | the network's party org (§8); replaces `ADMIN_DIDS` |
-| dauth | `REVOCATION_LISTEN` | cluster-internal address for `/revoked` |
-| dq | `REVOCATION_FEED_URL`, `REVOCATION_MAX_LAG` | dauth's internal URL, `60s` |
-
-Ingress read timeouts on the long-poll routes must exceed 30 seconds. nginx's default of 60 seconds is enough.
+| org host, dauth, dq | `NATS_URL` | the node's NATS (`nats://nats-<env>:4222`, the release din already uses) |
+| dq | `REVOCATION_MAX_LAG` | `60s` |
+| NATS | leaf node | the hub, with the node's account credentials and its own JetStream domain (§5) |
 
 ## 10. Not taken
 
 - **Spaces as storage**, for the org repository or for co-authored records. Its commits cannot be verified by a third party, and a did:dimo cannot be an authority. Revisit co-authored records if parties come to hold atproto identities.
 - **`managedspace` as a hook for our evaluator.** It answers per account for a whole space.
-- **Callback notify endpoints.** We use long-poll instead (decision 36).
+- **Callback notify endpoints.** Receivers dial out to NATS instead (decision 36).
+- **Long-poll HTTP feeds.** The first draft of this spec used `?after=&wait=` on every feed. NATS already runs on every install and does the same job, so it was dropped on 2026-12-03.
 - **LtHash set digests.** An order-independent digest of a record set is cheap to keep. Nothing needs one until the coverage index exists; worth noting for then.
 - **RFC 9421 message signatures in place of DPoP.** There is no reason to switch.
 
@@ -352,7 +362,7 @@ Ingress read timeouts on the long-poll routes must exceed 30 seconds. nginx's de
 4. **dauth:** `era` on each grant, and 5-minute live tokens. **dq:** the era check, the no-answer rule and its metrics, in their repositories, deployed in the §3.2 rollout order.
 5. **`scripts/demo.sh`:** after the sale, the insurer's pre-sale token and the seller's controller token are both refused with `token_stale` on their next query.
 
-**Phase 2**, each item on its trigger (§3.3): long-poll; registrations, re-evaluation and `/notices`, then dauth's and dq's feeds; acceptance; inbox; party repository; host moves. The tests listed in §4.7, §6, §7 and §8 come with each item.
+**Phase 2**, each item on its trigger (§3.3): the NATS streams and leaf-node setup; registrations, re-evaluation and the notice stream, then dauth's and dq's consumers; acceptance; inbox; party repository; host moves. The tests listed in §4.7, §6, §7 and §8 come with each item.
 
 ## 12. Open
 
@@ -365,6 +375,7 @@ Ingress read timeouts on the long-poll routes must exceed 30 seconds. nginx's de
 7. **Withdrawing an acceptance.** v1 does not allow it.
 8. **The residual we accept.** After a grant is revoked without a sale, its history token keeps reading the grant's windows for up to 2 hours (§3.1). Ask the first fleet customers whether that is acceptable. A "no" is the trigger for §4.
 9. **dq's control reads at fleet scale.** Phase 1 does one cached control read per subject. That is fine one car at a time, which is all v1 serves (decision 15). The deferred fleet query will need a batch read, or the era carried on the coverage reference.
+10. **NATS accounts across operators.** Who issues the NATS account and credentials for a node or a self-hosted org host, and how they are revoked. The answer should follow how nodes are admitted to the network.
 
 ## Sources
 
