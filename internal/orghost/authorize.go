@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/DIMO-Network/did-directory/internal/orghost/store"
+	"github.com/DIMO-Network/did-directory/pkg/control"
 	"github.com/DIMO-Network/did-directory/pkg/delegation"
 	"github.com/gofiber/fiber/v2"
 )
@@ -33,10 +34,53 @@ type AuthorizeRequest struct {
 }
 
 // AuthorizeResponse is delegation.Coverage plus the time it was evaluated at,
-// which is what the issuer sets a token's lifetime from.
+// which is what the issuer sets a token's lifetime from, and the vehicle's
+// control era in force at that time.
+//
+// The issuer binds each grant to Era, and the data service refuses a grant
+// whose era is no longer in force, so a token minted before a sale stops
+// reading the car once it changes hands (spec 2026-12-02 decision 46). Era is
+// absent when no era is in force, as for a deactivated vehicle. It is a pointer
+// because the genesis era is number 0, which must not read as absent.
 type AuthorizeResponse struct {
 	*delegation.Coverage
-	At time.Time `json:"at"`
+	At  time.Time `json:"at"`
+	Era *uint64   `json:"era,omitempty"`
+}
+
+// controlWitness keeps the first control state an evaluation read for its
+// vehicle, so the answer's era is the one the coverage was computed against.
+// Reading control state again after the evaluation could straddle the cache's
+// expiry and pair the seller's coverage with the buyer's era, which the data
+// service would then accept.
+type controlWitness struct {
+	delegation.Resolver
+	vehicle string
+	state   *control.State
+}
+
+func (w *controlWitness) ControlState(ctx context.Context, vehicle string) (*control.State, error) {
+	st, err := w.Resolver.ControlState(ctx, vehicle)
+	if err == nil && vehicle == w.vehicle && w.state == nil {
+		w.state = st
+	}
+	return st, err
+}
+
+// eraAt is the number of the era in force at at, or nil when none is: the
+// vehicle is deactivated, or was never controlled. It is EraAt and not
+// Current, because a transfer may take effect a few minutes after the
+// directory accepts it, and until then the seller still holds the car.
+func eraAt(st *control.State, at time.Time) *uint64 {
+	if st == nil || st.Deactivated {
+		return nil
+	}
+	e := st.EraAt(at)
+	if e == nil {
+		return nil
+	}
+	n := e.Number
+	return &n
 }
 
 // Refusal codes on a 403 from /authorize. They are the evaluator's errors by
@@ -94,7 +138,8 @@ func (s *Server) authorize(c *fiber.Ctx) error {
 	req.own()
 
 	at := s.repo.now()
-	ev := &delegation.Evaluator{Resolver: s.resolver}
+	witness := &controlWitness{Resolver: s.resolver, vehicle: req.Vehicle}
+	ev := &delegation.Evaluator{Resolver: witness}
 	var cov *delegation.Coverage
 	var err error
 	switch {
@@ -115,7 +160,7 @@ func (s *Server) authorize(c *fiber.Ctx) error {
 		log = log.Bool("recoveryUsed", true)
 	}
 	log.Msg("authorized")
-	return c.JSON(AuthorizeResponse{Coverage: cov, At: at})
+	return c.JSON(AuthorizeResponse{Coverage: cov, At: at, Era: eraAt(witness.state, at)})
 }
 
 // authorizeController answers a request that names no delegation: the caller
