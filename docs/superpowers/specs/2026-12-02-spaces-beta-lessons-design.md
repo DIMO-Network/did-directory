@@ -83,7 +83,7 @@ The designs in §4–§8 stay as written and are built only when their trigger f
 | Item | Build when | Design |
 |---|---|---|
 | Pushed revocation by token id | A customer or regulator needs revocation of something other than control (a tombstoned grant, a role, custody) faster than 5 minutes for live abilities or 2 hours for history. Or 5-minute live tokens push exchange load past budget. | §4 |
-| NATS feeds | The first Phase 2 feed is built. | §5 |
+| NATS feeds | `ORG_COVERAGE` is built (§5). The other two streams come with §4. | §5 |
 | Acceptance | Legal requires countersignature, and the booking apps can collect a signature at booking. Turning it on before then parks every booking grant that carries `terms`. | §6 |
 | Inbox | The first consumer lien or other `revocableBy: either` grant with a lender goes live (decision 1). | §7 |
 | Host moves | Self-hosting, or a second org host. | §8 |
@@ -110,6 +110,8 @@ Numbered after the design spec's decision 31. Phase 1 decisions move into its de
 | 44 | **When dq cannot read control state, it serves nothing past the last state it confirmed.** It clips each grant's windows at its last successful read, refuses the rest with 503 `control_unavailable`, and refuses a vehicle it never read. A stale revocation list in Phase 2 (`REVOCATION_MAX_LAG`, 60 seconds) falls back to expiry (decision 37). A service that executes live abilities refuses them while either is stale. | Phase 1. Revised 2026-12-03 from "refuse live, serve history". | Every dq read is history, latest values included, and an open-ended window is exactly what leaks after a sale. Serving history unchecked would reopen that leak for as long as the registry is down. Clipping at the last confirmed read keeps every answer one the registry backed. |
 | 45 | **Party attributes are DIMO-signed records in one public repository that every host reads** (§8). | Phase 2. Revised 2026-12-02 from settled. | It only matters with a second host. Until then, proofs carry party attributes on the host's word, a known limitation. |
 | 46 | **Each grant carries the vehicle's control era, and dq refuses a token whose era is no longer current.** | Phase 1 | It closes the post-sale leak in about 10 seconds with no new stateful service. A service that executes commands makes the same check when it is built. |
+| 47 | **Control openings go on the stream redacted. A follower takes each one whole from the org's host, as a feed reader, verifies it and applies nothing.** | Built (#42). Narrows decision 21. | Decision 21 keeps openings on the host, and a self-hosted host's feed goes to DIMO's hub. A redaction cannot be verified, since the CID covers the record it leaves out. A follower that moved past one on the next commit's prev alone would let the org's own host hide any commit, a revocation for instance, by calling it an opening. So openings stay off the broadcast stream but reach the host's `FEED_READER_DIDS`. Keeping them from those too needs redactions that can be verified, which means signing commits over a header and a record digest: a commit format change. |
+| 48 | **A feed message's ID is the commit's CID.** | Built (#42) | Org and seq would let any publisher take the ID of an org's next commit and have the genuine one dropped as a duplicate. Caught by the self-hosted test. |
 
 ---
 
@@ -197,22 +199,36 @@ When the feeds are healthy, revocation lag is the commit, plus re-evaluation, pl
 | A member leaves: their role is tombstoned | every token the member minted through that role | `unauthorized` |
 | Booking re-sync with nothing changed | none | |
 
-## 5. Feeds over NATS JetStream (Phase 2)
+## 5. Feeds over NATS JetStream
 
-Not needed for Phase 1.
+`ORG_COVERAGE` is built (#42, 2026-12-03): the org host publishes, and `pkg/orgfeed` follows. The other two streams wait for §4.
 
 Every service-to-service feed in this spec is a NATS JetStream stream, as the design spec's §11.2 planned for `ORG_COVERAGE`. The cloud runs a NATS cluster, and a single-binary install runs an embedded `nats-server` with JetStream. dimo-node already runs JetStream for din. Subjects and payloads are the same everywhere.
 
 | Stream | Subjects | Publisher | Payload | Kept |
 |---|---|---|---|---|
-| `ORG_COVERAGE` | `coverage.<orgSuffix>.<collection>` | org host, after each commit | the signed commit, byte for byte as `GET /orgs/:org/commits` serves it | 7 days |
+| `ORG_COVERAGE` | `coverage.<hostID>.<orgSuffix>.<collection>` | org host, after each commit | the commit as the org signed it, byte for byte as `GET /orgs/:org/commits` serves it; a control opening redacted to its place in the log | 7 days |
 | `ORG_NOTICES` | `notices.<issuerSuffix>` | org host, after re-evaluation (§4.3) | a notice line (§4.4) | 2 hours 10 minutes |
 | `TOKEN_REVOCATIONS` | `revoked.<issuerSuffix>` | dauth | `{jti, exp}` or `{jkt, until}` (§4.5) | 2 hours 10 minutes |
 
-- **NATS carries; it does not vouch.** `ORG_COVERAGE` carries commits as the org signed them. A consumer verifies each one against the org's `#dimo_org` keys (decision 42). When it follows all of an org's subjects (`coverage.<orgSuffix>.>`), it also checks that seq is unbroken, as a mirror checks the registry. A gap, or history older than the stream keeps, is filled from `GET /orgs/:org/commits?after=`. That route stays for fresh consumers, backups (`org:admin`), and anyone outside NATS. The host's store, not the stream, is the source of truth.
+- **NATS carries; it does not vouch.** A follower (`orgfeed.Follower`) verifies each commit against the org's `#dimo_org` keys from the registry's audit log (decision 42) and applies commits in seq order, each naming the one before as prev. A gap, or history older than the stream keeps, is filled from the org's host (`GET /orgs/:org/commits?after=`, which the host's `FEED_READER_DIDS` may read whole for any org, and nothing else). The host's store, not the stream, is the source of truth. Two different commits signed by the org's key at one seq halt that org, as the registry mirror halts. Nothing a publisher without the org's key sends can apply, hide a commit or halt an org.
+- **Openings go on the stream redacted (decision 47).** A `vehicleControl` commit names the vehicle and carries the salt that opens its commitment. The stream carries only its org, seq, prev, collection and CID. A redaction is only a hint that the seq exists. The follower takes that commit whole from the org's host, verifies it, and skips `Apply`, so no follower's index holds an opening. It never moves past a seq on less than the signed commit at that seq. A host that will not serve a commit whole stops its followers there, so nobody, the org's own host included, can hide a commit as an opening.
+- **The message ID is the commit's CID (decision 48).** A republished commit is stored once. An ID of org and seq would let any publisher take the ID of an org's next commit with a forgery, and the stream would drop the genuine one as a duplicate.
+- **The store is the outbox.** Each org's published seq says how far its log is on the stream. An append cues its org at once, and a sweep (`FEED_SWEEP_INTERVAL`, 30 seconds) catches whatever a cue missed: NATS down, a crash between append and publish, another replica's appends. Commits wait out an outage and nothing is lost.
 - **Notices and revocations are revoke-only.** A forged one can only end a token early, so they carry no signature. Publish permissions per NATS account are enough: only a host's account publishes `notices.>` for its issuers, and only dauth's account publishes `revoked.>` on its node.
-- **Nodes dial out.** A node's NATS joins DIMO's hub as a leaf node. The connection is outbound, so a node behind NAT works, and nothing calls back into it (decision 36). Each node is its own JetStream domain and sources from the hub only the subjects its account may read: its issuers' `notices` and the `coverage` of the orgs it serves. A self-hosted org host joins the same way, and the hub sources its `ORG_COVERAGE` subjects.
 - **Within one install**, dauth's revocations reach dq on the local NATS with no hop through the hub.
+
+**Three ways to reach the stream**, each tested against embedded `nats-server`:
+
+| Install | NATS | Org host settings |
+|---|---|---|
+| DIMO's cloud, or a single binary | its own; the stream lives there | `NATS_URL` local, `FEED_CREATE_STREAM=true` |
+| A node (dimo-node) | its own, with JetStream for din, joined to DIMO's hub as a leaf node that dials out | `NATS_URL` the node's NATS. Commits land once, in the hub's stream; the node keeps no copy. Followers on the node read it through the hub's JetStream domain (`NATS_JS_DOMAIN=hub`). |
+| A self-hosted org host | none of its own | `NATS_URL` DIMO's hub (`tls://`), `NATS_CREDS` an account that may publish only `coverage.<hostID>.>` and subscribe only `_INBOX.>` for its acks. It cannot publish as another host or touch the stream. |
+
+The host ID leads the subject so one account per host is enough, with no change as the host registers orgs. Anything a host publishes carries its ID, so junk is attributable to one account, which DIMO can rate-limit or revoke. Followers also bound what junk costs them. A refresh of an org's keys is honoured once per 10 seconds, and an org with no key is remembered as such for as long, so made-up orgs cost the registry one request each, not one per message.
+
+**Backfill from a self-hosted host.** Whoever controls an org DID chooses its `#dimo_org_host`, and a follower on DIMO's hub calls it with its own token. `orgfeed.HostSource` therefore calls only https endpoints on public addresses, checked when the connection is dialled so DNS cannot rebind past the check. It uses no proxy and follows no redirect.
 
 **Registry mirrors** keep polling `/export` once a second, as built (`internal/mirror`). A quiet `/export?after=head` is one index lookup a second per mirror. If that load ever shows, the registry publishes its operations on the identity firehose (`IDENTITY_OPS`) and mirrors follow it, verifying each operation as they do today.
 
@@ -340,6 +356,7 @@ Nothing restricts dq's outbound traffic, so reaching the registry needs no Netwo
 | dq | `DIRECTORY_URL` | the node's mirror |
 | org host | `PARTY_DID` | the network's party org (§8); replaces `ADMIN_DIDS` |
 | org host, dauth, dq | `NATS_URL` | the node's NATS (`nats://nats-<env>:4222`, the release din already uses) |
+| org host | `FEED_HOST_ID`, `FEED_READER_DIDS` | the node's host ID on the hub; the node's dauth and dq DIDs |
 | dq | `REVOCATION_MAX_LAG` | `60s` |
 | NATS | leaf node | the hub, with the node's account credentials and its own JetStream domain (§5) |
 
