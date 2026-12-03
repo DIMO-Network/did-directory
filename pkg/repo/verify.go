@@ -2,7 +2,6 @@ package repo
 
 import (
 	"fmt"
-	"time"
 
 	dimocrypto "github.com/DIMO-Network/did-directory/internal/crypto"
 	"github.com/DIMO-Network/did-directory/pkg/delegation"
@@ -19,15 +18,17 @@ type Head struct {
 }
 
 // VerifyLog checks an org's whole commit log offline: every signature verifies
-// against the org's #dimo_org key in force at the commit's committedAt (keys,
-// so a rotation does not invalidate what the old key signed), every commit
-// hashes to the CID the next one names, the sequence is unbroken from 1, every
-// record key is addressable, every record is in canonical form, and the
-// operations replay without contradiction (a create only where nothing is
-// live, an update or tombstone only over something live). It returns the state
-// of every record key touched.
-func VerifyLog(did string, log []Committed, keys KeySchedule) (map[string]Head, error) {
-	decoded := map[string]*dimocrypto.PublicKey{}
+// against key, the org's #dimo_org public key as a did:key, every commit
+// hashes to the CID the next one names, the sequence
+// is unbroken from 1, every record key is addressable, every record is in
+// canonical form, and the operations replay without contradiction (a create
+// only where nothing is live, an update or tombstone only over something live).
+// It returns the state of every record key touched.
+func VerifyLog(did string, log []Committed, key string) (map[string]Head, error) {
+	pub, err := dimocrypto.DecodeDIDKey(key)
+	if err != nil {
+		return nil, fmt.Errorf("decode did:key: %w", err)
+	}
 	heads := map[string]Head{}
 	var seq int64
 	var prev string
@@ -50,18 +51,6 @@ func VerifyLog(did string, log []Committed, keys KeySchedule) (map[string]Head, 
 		}
 		if err := delegation.ValidateRKey(c.RKey); err != nil {
 			return nil, fmt.Errorf("seq %d: %w", c.Seq, err)
-		}
-		didKey, ok := keys.At(c.CommittedAt)
-		if !ok {
-			return nil, fmt.Errorf("seq %d: no #dimo_org key in force at %s", c.Seq, c.CommittedAt.Format(time.RFC3339Nano))
-		}
-		pub, ok := decoded[didKey]
-		if !ok {
-			var err error
-			if pub, err = dimocrypto.DecodeDIDKey(didKey); err != nil {
-				return nil, fmt.Errorf("seq %d: decode did:key: %w", c.Seq, err)
-			}
-			decoded[didKey] = pub
 		}
 		if err := verify(&c.Commit, pub); err != nil {
 			return nil, fmt.Errorf("seq %d: %w", c.Seq, err)
