@@ -120,3 +120,42 @@ func TestRedactionOfOtherCollectionsRefused(t *testing.T) {
 	leaky := Entry{Committed: op, Redacted: true}
 	assert.ErrorIs(t, f.Receive(ctx, &leaky), ErrInvalid, "a redaction carrying the record is not one")
 }
+
+// An opening is private unless its controller marked it public. A public one
+// travels whole, and a follower applies it like any other commit; anything
+// that does not read as an opening stays private.
+func TestOpeningsArePrivateUnlessMarkedPublic(t *testing.T) {
+	c, f, a, _, _ := setup(t)
+	ctx := context.Background()
+	private := c.opening("did:dimo:car1")
+	assert.True(t, FeedEntry(private).Redacted)
+
+	public := c.publicOpening("did:dimo:car2")
+	e := FeedEntry(public)
+	assert.False(t, e.Redacted)
+	assert.Contains(t, string(e.Record), `"public":true`)
+
+	odd := c.nextIn(delegation.CollectionVehicleControl, "did:dimo:car3", `{"public":"yes"}`)
+	assert.True(t, FeedEntry(odd).Redacted, "a record that does not decode stays private")
+
+	// A follower that sees a public opening on the stream needs nothing from
+	// the host, and applies it.
+	f.Source = nil
+	f2 := &Follower{Keys: f.Keys, Apply: a.apply}
+	one := newChain(t, org, c.key)
+	one.add("a")
+	pub := one.publicOpening("did:dimo:car4")
+	require.NoError(t, f2.Receive(ctx, ent(one.all[0])))
+	pe := FeedEntry(pub)
+	require.NoError(t, f2.Receive(ctx, &pe))
+	assert.Equal(t, []int64{1, 2}, a.seqs)
+}
+
+func (c *chain) publicOpening(vehicle string) repo.Committed {
+	c.t.Helper()
+	cm := c.nextIn(delegation.CollectionVehicleControl, vehicle,
+		fmt.Sprintf(`{"controller":%q,"era":0,"public":true,"salt":"c2VjcmV0"}`, c.did))
+	c.head = cm
+	c.all = append(c.all, cm)
+	return cm
+}

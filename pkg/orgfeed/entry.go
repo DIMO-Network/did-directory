@@ -1,15 +1,16 @@
 package orgfeed
 
 import (
+	"encoding/json"
 	"fmt"
 
+	"github.com/DIMO-Network/did-directory/pkg/control"
 	"github.com/DIMO-Network/did-directory/pkg/delegation"
 	"github.com/DIMO-Network/did-directory/pkg/repo"
 )
 
-// Entry is one message on the stream, and one line of an org's log as a feed
-// reader sees it: a commit as the org signed it or, for a commit whose record
-// never leaves its host (Redacts), only its place in the log.
+// Entry is one message on the stream: a commit as the org signed it or, for a
+// private control opening (Private), only its place in the log.
 type Entry struct {
 	repo.Committed
 	// Redacted marks an entry that carries only the org, seq, prev,
@@ -19,17 +20,31 @@ type Entry struct {
 	Redacted bool `json:"redacted,omitempty"`
 }
 
-// Redacts reports whether a collection's commits leave the host redacted.
-// Control openings name the vehicle in their record key and carry the salt
-// that opens the vehicle's control commitment; design decision 21 keeps them
-// on the host except inside a coverage proof, and no follower needs them.
+// Redacts reports whether a collection's commits may go on the stream
+// redacted: control openings, which name the vehicle in their record key and
+// carry the salt that opens the vehicle's control commitment (design decision
+// 21). No other collection is ever redacted.
 func Redacts(collection string) bool {
 	return collection == delegation.CollectionVehicleControl
 }
 
-// FeedEntry is c as the stream carries it and a feed reader reads it.
-func FeedEntry(c repo.Committed) Entry {
+// Private reports whether c goes on the stream redacted: a control opening
+// its controller has not marked public (control.Opening.Public). One whose
+// record does not read as an opening is private too.
+func Private(c *repo.Committed) bool {
 	if !Redacts(c.Collection) {
+		return false
+	}
+	var o control.Opening
+	if len(c.Record) == 0 || json.Unmarshal(c.Record, &o) != nil {
+		return true
+	}
+	return !o.Public
+}
+
+// FeedEntry is c as the stream carries it: whole, or redacted when Private.
+func FeedEntry(c repo.Committed) Entry {
+	if !Private(&c) {
 		return Entry{Committed: c}
 	}
 	cid := c.CID

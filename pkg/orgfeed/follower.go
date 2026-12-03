@@ -17,7 +17,8 @@
 //   - A redaction is unsigned, and nothing in it shows what the commit was,
 //     so the follower never moves past one on its own: it takes the commit at
 //     that seq whole from the org's host (which must list the follower in
-//     FEED_READER_DIDS), verifies it, and skips Apply for an opening. A host
+//     FEED_READER_DIDS), verifies it, and skips Apply for a private opening.
+//     An opening its controller marked public travels whole. A host
 //     that will not serve a commit whole stops the follower at that seq, so
 //     no one, the org's own host included, can hide a commit as an opening.
 //   - Two different commits signed by the org's key at one seq, or a signed
@@ -234,13 +235,13 @@ func (f *Follower) fill(ctx context.Context, org string, head Head, until int64)
 }
 
 // next takes c, verified with CID cid, as the commit after head: it must name
-// head as prev, or the org's key signed two logs. A control opening moves the
-// head without reaching Apply (decision 47).
+// head as prev, or the org's key signed two logs. A private control opening
+// moves the head without reaching Apply (decision 47).
 func (f *Follower) next(ctx context.Context, org string, head Head, c *repo.Committed, cid string) error {
 	if c.Prev != head.CID {
 		return f.halt(org, fmt.Errorf("%w: seq %d names prev %s, but seq %d is %s", ErrForked, c.Seq, c.Prev, head.Seq, head.CID))
 	}
-	if f.Apply != nil && !Redacts(c.Collection) {
+	if f.Apply != nil && !Private(c) {
 		if err := f.Apply(ctx, c); err != nil {
 			return fmt.Errorf("apply %s seq %d: %w", org, c.Seq, err)
 		}

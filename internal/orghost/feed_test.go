@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/DIMO-Network/did-directory/internal/orghost/store"
+	"github.com/DIMO-Network/did-directory/pkg/control"
+	"github.com/DIMO-Network/did-directory/pkg/delegation"
 	"github.com/DIMO-Network/did-directory/pkg/orgfeed"
 	"github.com/DIMO-Network/did-directory/pkg/repo"
 	"github.com/rs/zerolog"
@@ -227,6 +229,18 @@ func TestOpeningsOnTheFeed(t *testing.T) {
 			assert.Empty(t, op.Record)
 			assert.Empty(t, op.RKey)
 			assert.NotContains(t, s.msgs[0].subject, "car1")
+
+			// A controller may mark an opening public; that one travels whole.
+			const car2 = "did:dimo:car2"
+			salt, err := control.NewSalt()
+			require.NoError(t, err)
+			status, resp := h.do(http.MethodPut, "/orgs/"+org+"/"+delegation.CollectionVehicleControl+"/"+car2, org,
+				control.Opening{Controller: org, Salt: salt, Public: true})
+			require.Equal(t, http.StatusCreated, status, resp)
+			require.NoError(t, p.PublishOrg(t.Context(), org))
+			require.Len(t, s.msgs, 3)
+			assert.False(t, s.msgs[2].commit.Redacted)
+			assert.Equal(t, car2, s.msgs[2].commit.RKey)
 
 			status, body := h.get("/orgs/"+org+"/commits", feedReaderDID)
 			require.Equal(t, http.StatusOK, status, string(body))
