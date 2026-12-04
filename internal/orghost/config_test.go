@@ -159,6 +159,10 @@ func TestLoadSettings_Feed(t *testing.T) {
 		Sweep: DefaultFeedSweep}, feed, "a self-hosted host publishes and does not create the stream")
 	assert.Equal(t, []string{"did:dimo:a", "did:dimo:b"}, s.FeedReaderDIDs)
 
+	t.Setenv("FEED_CREATE_STREAM", "yes")
+	_, err = LoadSettings("/nonexistent")
+	assert.ErrorContains(t, err, "FEED_CREATE_STREAM", "a value it cannot read is an error, not false")
+
 	t.Setenv("FEED_CREATE_STREAM", "true")
 	t.Setenv("NATS_JS_DOMAIN", "hub")
 	t.Setenv("FEED_SWEEP_INTERVAL", "10s")

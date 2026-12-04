@@ -45,8 +45,9 @@ func TestFeedEntryRedactsOpenings(t *testing.T) {
 }
 
 // A redaction on the stream is a hint that the seq exists. The follower takes
-// that commit whole from the org's host, verifies it, and moves past it
-// without handing it to Apply: no follower's index holds an opening.
+// that commit whole from the org's host and verifies it. Apply sees it as a
+// tombstone of its record key with no record or signature, so an index drops
+// any public opening it held for that vehicle and never holds a private one.
 func TestOpeningFetchedFromHostNotApplied(t *testing.T) {
 	c, f, a, src, _ := setup(t)
 	ctx := context.Background()
@@ -58,10 +59,50 @@ func TestOpeningFetchedFromHostNotApplied(t *testing.T) {
 		e := FeedEntry(cm)
 		require.NoError(t, f.Receive(ctx, &e))
 	}
-	assert.Equal(t, []int64{1, 3}, a.seqs, "the opening is never applied")
+	assert.Equal(t, []int64{1, 2, 3}, a.seqs)
+	withheld := a.commits[1]
+	assert.Equal(t, repo.OpTombstone, withheld.Op)
+	assert.Equal(t, "did:dimo:car", withheld.RKey)
+	assert.Empty(t, withheld.Record)
+	assert.Empty(t, withheld.Sig)
 	h, err := f.head(ctx, org)
 	require.NoError(t, err)
 	assert.Equal(t, Head{Seq: 3, CID: three.CID}, h)
+}
+
+// An opening the controller made public and later deleted, or made private
+// again, does not stay in the follower's index.
+func TestPublicOpeningWithdrawn(t *testing.T) {
+	c, f, a, src, _ := setup(t)
+	ctx := context.Background()
+	pub := c.publicOpening("did:dimo:car")
+	private := c.nextIn(delegation.CollectionVehicleControl, "did:dimo:car",
+		fmt.Sprintf(`{"controller":%q,"era":0,"salt":"c2VjcmV0"}`, c.did))
+	c.head, c.all = private, append(c.all, private)
+	src.logs[org] = c.all
+	for _, cm := range []repo.Committed{pub, private} {
+		e := FeedEntry(cm)
+		require.NoError(t, f.Receive(ctx, &e))
+	}
+	require.Len(t, a.commits, 2)
+	assert.Contains(t, string(a.commits[0].Record), `"public":true`)
+	assert.Equal(t, repo.OpTombstone, a.commits[1].Op, "made private again: the index drops it")
+	assert.Equal(t, "did:dimo:car", a.commits[1].RKey)
+}
+
+// A redaction past the end of the log the org's host serves names a commit
+// that does not exist. It is refused after one look at the host, and never
+// retried.
+func TestRedactionPastTheHostsLogRefused(t *testing.T) {
+	c, f, a, src, _ := setup(t)
+	ctx := context.Background()
+	c.add("a")
+	src.logs[org] = c.all
+	junk := Entry{Committed: repo.Committed{Commit: repo.Commit{DID: org, Seq: 1_000_000, Prev: "x",
+		Collection: delegation.CollectionVehicleControl}, CID: "bafyjunk"}, Redacted: true}
+	assert.ErrorIs(t, f.Receive(ctx, &junk), ErrInvalid)
+	assert.Equal(t, []int64{1}, a.seqs, "what the host does serve was taken on the way")
+	assert.NoError(t, f.Halted(org))
 }
 
 // A redaction is unsigned, and the follower cannot tell from it what the

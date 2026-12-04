@@ -78,19 +78,19 @@ func TestFeedEndToEnd(t *testing.T) {
 	}()
 
 	h.tag(org, "a")
-	h.control("did:dimo:car1", org) // redacted on the stream, fetched whole, never applied
+	h.control("did:dimo:car1", org) // redacted on the stream, fetched whole, applied withheld
 	h.tag(org, "b")
 	h.tag(org, "c")
 	require.Eventually(t, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return len(got) == 3
+		return len(got) == 4
 	}, 5*time.Second, 10*time.Millisecond)
 	log, err := st.Commits(ctx, org, 0, 10)
 	require.NoError(t, err)
 	require.Len(t, log, 4)
 	mu.Lock()
-	assert.Equal(t, []repo.Committed{log[0], log[2], log[3]}, got)
+	assert.Equal(t, []repo.Committed{log[0], orgfeed.Withheld(&log[1]), log[2], log[3]}, got)
 	mu.Unlock()
 	assert.NoError(t, f.Halted(org))
 }

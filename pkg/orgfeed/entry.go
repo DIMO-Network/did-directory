@@ -71,3 +71,12 @@ func checkRedaction(e *Entry) error {
 	}
 	return nil
 }
+
+// Withheld is a private opening as a follower's Apply sees it: a tombstone of
+// its record key, with no record and no signature. An index drops any public
+// opening it held for that vehicle, and never holds a private one.
+func Withheld(c *repo.Committed) repo.Committed {
+	w := *c
+	w.Op, w.Record, w.Sig = repo.OpTombstone, nil, ""
+	return w
+}

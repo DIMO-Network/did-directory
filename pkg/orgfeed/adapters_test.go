@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -209,4 +210,22 @@ func TestDirectoryKeysRemembersFailures(t *testing.T) {
 	now = now.Add(11 * time.Second)
 	_, _ = keys.Keys(ctx, org, false)
 	assert.Equal(t, 2, dir.calls)
+}
+
+// Entries past their lifetime are dropped as new ones come in, so junk under
+// made-up orgs does not grow the cache without bound.
+func TestDirectoryKeysForgetsExpired(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	keys := &DirectoryKeys{Dir: &auditLog{}, MinRefresh: 10 * time.Second, now: func() time.Time { return now }}
+	for i := range 2000 {
+		_, _ = keys.Keys(ctx, fmt.Sprintf("did:dimo:junk%d", i), false)
+	}
+	now = now.Add(11 * time.Second)
+	for i := range 2000 {
+		_, _ = keys.Keys(ctx, fmt.Sprintf("did:dimo:more%d", i), false)
+	}
+	keys.mu.Lock()
+	defer keys.mu.Unlock()
+	assert.Less(t, len(keys.cache), 2100)
 }

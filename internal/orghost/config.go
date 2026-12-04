@@ -167,7 +167,11 @@ func LoadSettings(path string) (*Settings, error) {
 	env("FEED_HOST_ID", &s.FeedHostID)
 	env("FEED_SWEEP_INTERVAL", &s.FeedSweepInterval)
 	if v := os.Getenv("FEED_CREATE_STREAM"); v != "" {
-		s.FeedCreateStream, _ = strconv.ParseBool(v)
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("FEED_CREATE_STREAM must be true or false, not %q", v)
+		}
+		s.FeedCreateStream = b
 	}
 	if v := os.Getenv("FEED_READER_DIDS"); v != "" {
 		s.FeedReaderDIDs = splitList(v)

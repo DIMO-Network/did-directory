@@ -17,8 +17,8 @@
 //   - A redaction is unsigned, and nothing in it shows what the commit was,
 //     so the follower never moves past one on its own: it takes the commit at
 //     that seq whole from the org's host (which must list the follower in
-//     FEED_READER_DIDS), verifies it, and skips Apply for a private opening.
-//     An opening its controller marked public travels whole. A host
+//     FEED_READER_DIDS), verifies it, and hands a private opening to Apply
+//     withheld. An opening its controller marked public travels whole. A host
 //     that will not serve a commit whole stops the follower at that seq, so
 //     no one, the org's own host included, can hide a commit as an opening.
 //   - Two different commits signed by the org's key at one seq, or a signed
@@ -42,9 +42,15 @@ import (
 )
 
 var (
-	// ErrInvalid is a commit that does not verify against the org's keys, or
-	// is malformed. It is refused and changes nothing.
-	ErrInvalid = errors.New("commit does not verify")
+	// ErrInvalid is an entry that is malformed, or a redaction of a seq the
+	// org's host does not have. It will never apply, and changes nothing.
+	ErrInvalid = errors.New("invalid feed entry")
+	// ErrUnverified is a commit that does not verify against the org's keys
+	// as the follower knows them. It changes nothing, and is retryable a
+	// bounded number of times: the org may have rotated a moment ago, and a
+	// refresh of its keys is honoured at most once per DirectoryKeys'
+	// MinRefresh.
+	ErrUnverified = errors.New("commit does not verify")
 	// ErrForked is two different validly signed commits at one seq of an org's
 	// log. The follower halts the org.
 	ErrForked = errors.New("org log forked")
@@ -53,6 +59,10 @@ var (
 	// ErrGap is a commit past a gap the source could not fill, or with no
 	// source to ask. Nothing past the head applies; it is retryable.
 	ErrGap = errors.New("commits are missing before this one")
+
+	// errNotServed is a fill that reached the end of the log the org's host
+	// serves before the seq it was asked for.
+	errNotServed = errors.New("past the end of the log its host serves")
 )
 
 // Head is the last commit applied for an org: its seq and CID. The zero Head
@@ -60,6 +70,9 @@ var (
 type Head struct {
 	Seq int64  `json:"seq"`
 	CID string `json:"cid"`
+	// Halted says why the follower halted the org, kept with the head so a
+	// restart does not forget it.
+	Halted string `json:"halted,omitempty"`
 }
 
 // Keys answers an org's #dimo_org keys over time. refresh asks for the
@@ -93,17 +106,25 @@ type Follower struct {
 	// Heads keeps the heads; nil keeps them in memory.
 	Heads Heads
 	// Apply is called with each commit once it has verified, in seq order. An
-	// error leaves the head where it was, so the commit comes again.
+	// error leaves the head where it was, so the commit comes again. A private
+	// control opening reaches it as a tombstone of its record key, with no
+	// record and no signature (Withheld).
 	Apply func(ctx context.Context, c *repo.Committed) error
 
 	init   sync.Once
 	mem    *MemoryHeads
-	locks  sync.Map // org -> *sync.Mutex
 	mu     sync.Mutex
+	locks  map[string]*orgLock
 	halted map[string]error
 }
 
-// Halted returns why org is halted, or nil.
+type orgLock struct {
+	mu    sync.Mutex
+	users int
+}
+
+// Halted returns why org is halted in this process, or nil. Receive and
+// CatchUp also refuse an org halted before a restart (Head.Halted).
 func (f *Follower) Halted(org string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -131,9 +152,6 @@ func (f *Follower) Receive(ctx context.Context, e *Entry) error {
 	}
 	unlock := f.lock(org)
 	defer unlock()
-	if err := f.Halted(org); err != nil {
-		return fmt.Errorf("%w: %v", ErrHalted, err)
-	}
 	head, err := f.head(ctx, org)
 	if err != nil {
 		return err
@@ -143,6 +161,9 @@ func (f *Follower) Receive(ctx context.Context, e *Entry) error {
 			return nil
 		}
 		_, err := f.fill(ctx, org, head, e.Seq)
+		if errors.Is(err, errNotServed) {
+			return fmt.Errorf("%w: %s seq %d is a redaction of a commit its host does not have", ErrInvalid, org, e.Seq)
+		}
 		return err
 	}
 	if e.Seq < head.Seq {
@@ -154,7 +175,7 @@ func (f *Follower) Receive(ctx context.Context, e *Entry) error {
 	}
 	if e.Seq == head.Seq {
 		if cid != head.CID {
-			return f.halt(org, fmt.Errorf("%w: seq %d is %s here and %s on the stream", ErrForked, e.Seq, head.CID, cid))
+			return f.halt(ctx, org, head, fmt.Errorf("%w: seq %d is %s here and %s on the stream", ErrForked, e.Seq, head.CID, cid))
 		}
 		return nil
 	}
@@ -172,9 +193,6 @@ func (f *Follower) Receive(ctx context.Context, e *Entry) error {
 func (f *Follower) CatchUp(ctx context.Context, org string) error {
 	unlock := f.lock(org)
 	defer unlock()
-	if err := f.Halted(org); err != nil {
-		return fmt.Errorf("%w: %v", ErrHalted, err)
-	}
 	head, err := f.head(ctx, org)
 	if err != nil {
 		return err
@@ -228,7 +246,7 @@ func (f *Follower) fill(ctx context.Context, org string, head Head, until int64)
 			if until < 0 {
 				return head, nil
 			}
-			return head, fmt.Errorf("%w: %s seq %d to %d, which its host does not serve yet", ErrGap, org, head.Seq+1, until)
+			return head, fmt.Errorf("%w: %s seq %d to %d: %w", ErrGap, org, head.Seq+1, until, errNotServed)
 		}
 	}
 	return head, nil
@@ -236,13 +254,18 @@ func (f *Follower) fill(ctx context.Context, org string, head Head, until int64)
 
 // next takes c, verified with CID cid, as the commit after head: it must name
 // head as prev, or the org's key signed two logs. A private control opening
-// moves the head without reaching Apply (decision 47).
+// reaches Apply withheld (decision 47).
 func (f *Follower) next(ctx context.Context, org string, head Head, c *repo.Committed, cid string) error {
 	if c.Prev != head.CID {
-		return f.halt(org, fmt.Errorf("%w: seq %d names prev %s, but seq %d is %s", ErrForked, c.Seq, c.Prev, head.Seq, head.CID))
+		return f.halt(ctx, org, head, fmt.Errorf("%w: seq %d names prev %s, but seq %d is %s", ErrForked, c.Seq, c.Prev, head.Seq, head.CID))
 	}
-	if f.Apply != nil && !Private(c) {
-		if err := f.Apply(ctx, c); err != nil {
+	if f.Apply != nil {
+		applied := c
+		if Private(c) {
+			w := Withheld(c)
+			applied = &w
+		}
+		if err := f.Apply(ctx, applied); err != nil {
 			return fmt.Errorf("apply %s seq %d: %w", org, c.Seq, err)
 		}
 	}
@@ -265,21 +288,39 @@ func (f *Follower) verify(ctx context.Context, c *repo.Committed) (string, error
 		}
 		lastErr = err
 	}
-	return "", fmt.Errorf("%w: %s %v", ErrInvalid, c.DID, lastErr)
+	return "", fmt.Errorf("%w: %s %v", ErrUnverified, c.DID, lastErr)
 }
 
-func (f *Follower) halt(org string, err error) error {
+// halt halts org at head for err, and keeps it with the head so a restart
+// does not forget it.
+func (f *Follower) halt(ctx context.Context, org string, head Head, err error) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if f.halted == nil {
 		f.halted = map[string]error{}
 	}
 	f.halted[org] = err
+	f.mu.Unlock()
+	head.Halted = err.Error()
+	if serr := f.heads().SetHead(ctx, org, head); serr != nil {
+		return errors.Join(err, fmt.Errorf("record the halt: %w", serr))
+	}
 	return err
 }
 
+// head is org's head, or ErrHalted if the follower halted it, in this process
+// or before a restart.
 func (f *Follower) head(ctx context.Context, org string) (Head, error) {
-	return f.heads().Head(ctx, org)
+	if err := f.Halted(org); err != nil {
+		return Head{}, fmt.Errorf("%w: %v", ErrHalted, err)
+	}
+	h, err := f.heads().Head(ctx, org)
+	if err != nil {
+		return Head{}, err
+	}
+	if h.Halted != "" {
+		return Head{}, fmt.Errorf("%w: %s", ErrHalted, h.Halted)
+	}
+	return h, nil
 }
 
 func (f *Follower) heads() Heads {
@@ -290,11 +331,29 @@ func (f *Follower) heads() Heads {
 	return f.mem
 }
 
+// lock takes org's lock. The lock is kept only while someone holds or waits
+// for it, so orgs named by junk leave nothing behind.
 func (f *Follower) lock(org string) func() {
-	mu, _ := f.locks.LoadOrStore(org, &sync.Mutex{})
-	m := mu.(*sync.Mutex)
-	m.Lock()
-	return m.Unlock
+	f.mu.Lock()
+	if f.locks == nil {
+		f.locks = map[string]*orgLock{}
+	}
+	l := f.locks[org]
+	if l == nil {
+		l = &orgLock{}
+		f.locks[org] = l
+	}
+	l.users++
+	f.mu.Unlock()
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		f.mu.Lock()
+		if l.users--; l.users == 0 {
+			delete(f.locks, org)
+		}
+		f.mu.Unlock()
+	}
 }
 
 // MemoryHeads keeps heads in memory.

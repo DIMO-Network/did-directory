@@ -41,9 +41,10 @@ type DirectoryKeys struct {
 	TTL        time.Duration
 	MinRefresh time.Duration
 
-	now   func() time.Time
-	mu    sync.Mutex
-	cache map[string]cachedKeys
+	now       func() time.Time
+	mu        sync.Mutex
+	cache     map[string]cachedKeys
+	nextSweep int
 }
 
 type cachedKeys struct {
@@ -87,6 +88,18 @@ func (d *DirectoryKeys) Keys(ctx context.Context, org string, refresh bool) (rep
 		d.cache = map[string]cachedKeys{}
 	}
 	d.cache[org] = cachedKeys{keys: keys, err: err, fetched: now}
+	if len(d.cache) >= d.nextSweep {
+		// Drop what has outlived its use, so orgs named by junk do not grow
+		// the cache without bound. Sweeping again only once it has doubled
+		// keeps the cost per lookup constant.
+		for o, c := range d.cache {
+			age := now.Sub(c.fetched)
+			if (c.err != nil && age >= minRefresh) || age >= ttl {
+				delete(d.cache, o)
+			}
+		}
+		d.nextSweep = max(2*len(d.cache), 1024)
+	}
 	d.mu.Unlock()
 	return keys, err
 }

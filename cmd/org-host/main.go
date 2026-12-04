@@ -188,9 +188,16 @@ func main() {
 					log.Fatal().Err(err).Msg("Bad NATS_JS_DOMAIN")
 				}
 			}
-			if _, err := orgfeed.EnsureStream(ctx, streamJS); err != nil {
-				log.Fatal().Err(err).Str("stream", orgfeed.Stream).Msg("Failed to create the commit feed stream")
-			}
+			// In the background: a NATS that is down at start only delays the
+			// feed, and the publisher's sweep catches up once the stream exists.
+			go func() {
+				err := orgfeed.EnsureStreamRetrying(ctx, streamJS, 10*time.Second, func(err error) {
+					log.Warn().Err(err).Str("stream", orgfeed.Stream).Msg("Commit feed stream not created yet; retrying")
+				})
+				if err == nil {
+					log.Info().Str("stream", orgfeed.Stream).Msg("Commit feed stream ready")
+				}
+			}()
 		}
 		publisher := &orghost.Publisher{Store: st, Sink: &orgfeed.JetStreamSink{JS: js}, HostID: feed.HostID, Sweep: feed.Sweep, Log: log}
 		repo.OnAppend = publisher.Notify

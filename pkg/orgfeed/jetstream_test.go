@@ -66,7 +66,7 @@ func follow(t *testing.T, js jetstream.JetStream, f *Follower, orgs ...string) {
 	started := make(chan struct{})
 	go func() {
 		close(started)
-		_ = Consume(ctx, js, f, ConsumeOptions{Orgs: orgs, RetryDelay: 50 * time.Millisecond, Log: zerolog.Nop()})
+		_ = Consume(ctx, js, f, ConsumeOptions{Orgs: orgs, RetryDelay: 50 * time.Millisecond, MaxDeliveries: 3, Log: zerolog.Nop()})
 	}()
 	<-started
 	// Consume creates its consumer before it returns to the loop; wait for it.
@@ -214,4 +214,84 @@ func consumerName(t *testing.T, js jetstream.JetStream) string {
 	}
 	t.Fatal("no consumer")
 	return ""
+}
+
+// hangingSource is an org host that accepts a connection and never answers,
+// for one org.
+type hangingSource struct {
+	Source
+	org string
+}
+
+func (h *hangingSource) Commits(ctx context.Context, org string, after int64) ([]Entry, error) {
+	if org == h.org {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return h.Source.Commits(ctx, org, after)
+}
+
+// One org whose host never answers holds up that org's commits only: the
+// others keep applying.
+func TestSlowHostStallsOnlyItsOrg(t *testing.T) {
+	const slow = "did:dimo:bbbbbbbbbbbbbbbbbbbbbbbb"
+	c, f, a, src, keys := setup(t)
+	slowKey, slowDIDKey := newKey(t)
+	keys.schedules[slow] = repo.SingleKey(slowDIDKey)
+	s := newChain(t, slow, slowKey)
+	f.Source = &hangingSource{Source: src, org: slow}
+
+	srv := runServer(t, &server.Options{JetStream: true})
+	_, js := dial(t, srv, "")
+	_, err := EnsureStream(context.Background(), js)
+	require.NoError(t, err)
+	follow(t, js, f)
+
+	s.add("a")
+	gapped := s.add("b") // seq 2 arrives first: the follower asks the host for seq 1
+	require.NoError(t, publish(t, js, "dimo-cloud", &gapped))
+	for _, rk := range []string{"a", "b", "c"} {
+		cm := c.add(rk)
+		require.NoError(t, publish(t, js, "dimo-cloud", &cm))
+	}
+	require.Eventually(t, func() bool { return len(a.got()) == 3 }, 5*time.Second, 10*time.Millisecond)
+}
+
+// A host that creates the stream and starts before its NATS does not exit: it
+// keeps trying until NATS is up.
+func TestEnsureStreamWaitsForNATS(t *testing.T) {
+	port := freePort(t)
+	nc, js, err := Connect(fmt.Sprintf("nats://127.0.0.1:%d", port), "", "", "test")
+	require.NoError(t, err, "connecting succeeds while NATS is down, and keeps trying")
+	t.Cleanup(nc.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- EnsureStreamRetrying(ctx, js, 50*time.Millisecond, func(error) {}) }()
+
+	time.Sleep(200 * time.Millisecond)
+	s, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: port, NoLog: true, NoSigs: true, JetStream: true, StoreDir: t.TempDir()})
+	require.NoError(t, err)
+	go s.Start()
+	t.Cleanup(s.Shutdown)
+	require.NoError(t, <-done)
+	_, err = js.Stream(ctx, Stream)
+	require.NoError(t, err)
+}
+
+// A message that cannot apply yet waits longer each time, up to
+// MaxRetryDelay, and is given up on after MaxDeliveries.
+func TestRetryDelays(t *testing.T) {
+	var o ConsumeOptions
+	assert.Equal(t, 5*time.Second, o.delay(1))
+	assert.Equal(t, 10*time.Second, o.delay(2))
+	assert.Equal(t, 640*time.Second, o.delay(8))
+	assert.Equal(t, MaxRetryDelay, o.delay(9))
+	assert.Equal(t, MaxRetryDelay, o.delay(20))
+	assert.Equal(t, 20, o.maxDeliveries())
+	var total time.Duration
+	for n := 1; n < o.maxDeliveries(); n++ {
+		total += o.delay(n)
+	}
+	assert.InDelta(t, 3*time.Hour, total, float64(30*time.Minute), "about three hours before a message is given up on")
 }

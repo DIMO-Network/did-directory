@@ -146,9 +146,10 @@ func (s *logSource) Commits(_ context.Context, org string, after int64) ([]Entry
 }
 
 type applied struct {
-	mu   sync.Mutex
-	seqs []int64
-	fail error
+	mu      sync.Mutex
+	seqs    []int64
+	commits []repo.Committed
+	fail    error
 }
 
 func (a *applied) apply(_ context.Context, c *repo.Committed) error {
@@ -160,6 +161,7 @@ func (a *applied) apply(_ context.Context, c *repo.Committed) error {
 		return err
 	}
 	a.seqs = append(a.seqs, c.Seq)
+	a.commits = append(a.commits, *c)
 	return nil
 }
 
@@ -212,10 +214,10 @@ func TestReceiveForgery(t *testing.T) {
 	forger := newChain(t, org, thief)
 	forger.head = one
 	forged := forger.next("x", `{"name":"x"}`)
-	assert.ErrorIs(t, f.Receive(ctx, ent(forged)), ErrInvalid)
+	assert.ErrorIs(t, f.Receive(ctx, ent(forged)), ErrUnverified)
 
 	atHead := newChain(t, org, thief).next("y", `{"name":"y"}`) // seq 1, as the head
-	assert.ErrorIs(t, f.Receive(ctx, ent(atHead)), ErrInvalid)
+	assert.ErrorIs(t, f.Receive(ctx, ent(atHead)), ErrUnverified)
 
 	assert.NoError(t, f.Halted(org))
 	two := c.add("b")
@@ -329,7 +331,7 @@ func TestSourceForgeryRefused(t *testing.T) {
 	c.add("b")
 	three := c.add("c")
 
-	assert.ErrorIs(t, f.Receive(ctx, ent(three)), ErrInvalid)
+	assert.ErrorIs(t, f.Receive(ctx, ent(three)), ErrUnverified)
 	assert.NoError(t, f.Halted(org))
 	assert.Equal(t, []int64{1}, a.seqs)
 }
@@ -374,4 +376,37 @@ func TestHeadsPersist(t *testing.T) {
 	require.NoError(t, restarted.Receive(ctx, ent(two)))
 	require.NoError(t, restarted.Receive(ctx, ent(one)))
 	assert.Equal(t, []int64{1, 2}, a.seqs)
+}
+
+// A halt survives a restart: it is kept with the head, and a follower that
+// starts on the same heads refuses the org as the one that halted it did.
+func TestHaltPersists(t *testing.T) {
+	c, f, _, _, _ := setup(t)
+	ctx := context.Background()
+	heads := &MemoryHeads{}
+	f.Heads = heads
+	one := c.add("a")
+	require.NoError(t, f.Receive(ctx, ent(one)))
+	other := c.next("b", `{"name":"other"}`)
+	two := c.add("c")
+	require.NoError(t, f.Receive(ctx, ent(two)))
+	assert.ErrorIs(t, f.Receive(ctx, ent(other)), ErrForked)
+
+	restarted := &Follower{Keys: f.Keys, Source: f.Source, Heads: heads, Apply: f.Apply}
+	assert.ErrorIs(t, restarted.Receive(ctx, ent(c.add("d"))), ErrHalted)
+	assert.ErrorIs(t, restarted.CatchUp(ctx, org), ErrHalted)
+}
+
+// The follower keeps a lock for an org only while one of its commits is being
+// taken: orgs named by junk leave nothing behind.
+func TestLocksAreReleased(t *testing.T) {
+	c, f, _, _, _ := setup(t)
+	ctx := context.Background()
+	require.NoError(t, f.Receive(ctx, ent(c.add("a"))))
+	junk := ent(c.add("b"))
+	junk.DID = "did:dimo:nobody"
+	_ = f.Receive(ctx, junk)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	assert.Empty(t, f.locks)
 }

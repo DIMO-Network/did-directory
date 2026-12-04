@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -45,6 +46,27 @@ func EnsureStream(ctx context.Context, js jetstream.JetStream) (jetstream.Stream
 	return js.CreateOrUpdateStream(ctx, StreamConfig())
 }
 
+// EnsureStreamRetrying runs EnsureStream until it succeeds, every interval,
+// telling onErr of each failure: a host that creates the stream and starts
+// before its NATS waits for it instead of exiting. It returns nil once the
+// stream exists, or ctx's error.
+func EnsureStreamRetrying(ctx context.Context, js jetstream.JetStream, every time.Duration, onErr func(error)) error {
+	for {
+		attempt, cancel := context.WithTimeout(ctx, max(every, 5*time.Second))
+		_, err := EnsureStream(attempt, js)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		onErr(err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(every):
+		}
+	}
+}
+
 // JetStreamSink publishes commits to Stream and waits for the stream's ack.
 // It works over any connection that reaches the stream: the cloud's NATS, a
 // node's NATS that is a leaf of the hub, or a self-hosted host's own outbound
@@ -70,25 +92,64 @@ type ConsumeOptions struct {
 	// Orgs limits the consumer to these orgs' subjects; empty follows every
 	// org on the stream.
 	Orgs []string
-	// RetryDelay is how long a commit that could not apply yet (a gap its host
-	// could not fill, an Apply that failed) waits before it comes again.
-	// Five seconds when zero.
+	// RetryDelay is the first wait before a commit that could not apply yet
+	// comes again: a gap its host could not fill, keys a moment behind a
+	// rotation, an Apply that failed. It doubles with each delivery, up to
+	// MaxRetryDelay. Five seconds when zero.
 	RetryDelay time.Duration
-	Log        zerolog.Logger
+	// MaxDeliveries bounds how often one message is tried before it is
+	// terminated: 20 when zero, about three hours at the default delays. A
+	// commit given up on is not lost to the follower: its org's next commit
+	// fills it from the host, as CatchUp does.
+	MaxDeliveries int
+	Log           zerolog.Logger
 }
 
-// Consume feeds Stream to f until ctx is done. Messages are not held to one
-// at a time: one org whose host is down must not stall the rest, and the
-// follower orders each org's commits itself (a gap pulls from the host, a
-// repeat is ignored). Each message is acked once f
-// applied it or found it already applied; a commit that does not verify, or
-// that belongs to a halted org, is terminated, since it will never apply; any
-// other failure is retried after RetryDelay.
+// Consumer settings.
+const (
+	// MaxRetryDelay caps the wait between deliveries of one message.
+	MaxRetryDelay = 15 * time.Minute
+	// consumerAckWait is how long the server waits for an answer to a
+	// delivery before it delivers again. A worker taking a commit tells the
+	// server it is still at it every inProgressEvery, through a slow fill.
+	consumerAckWait = 2 * time.Minute
+	inProgressEvery = 30 * time.Second
+	// orgQueue is how many messages of one org wait for its worker, and
+	// workerIdle how long a worker with none waits before it exits.
+	orgQueue   = 64
+	workerIdle = time.Minute
+)
+
+func (o ConsumeOptions) delay(delivered int) time.Duration {
+	d := o.RetryDelay
+	if d <= 0 {
+		d = 5 * time.Second
+	}
+	for i := 1; i < delivered && d < MaxRetryDelay; i++ {
+		d *= 2
+	}
+	return min(d, MaxRetryDelay)
+}
+
+func (o ConsumeOptions) maxDeliveries() int {
+	if o.MaxDeliveries <= 0 {
+		return 20
+	}
+	return o.MaxDeliveries
+}
+
+// Consume feeds Stream to f until ctx is done. Each org's messages go to a
+// worker of their own, in the order they arrive, so an org whose host is slow
+// or gone holds up its own commits only. Each message is acked once f applied
+// it or found it already applied. One that will never apply (malformed, a
+// redaction of a commit its host does not have, an org f halted) is
+// terminated. Anything else comes again after a delay that grows with each
+// delivery, until MaxDeliveries.
 func Consume(ctx context.Context, js jetstream.JetStream, f *Follower, opts ConsumeOptions) error {
 	cfg := jetstream.ConsumerConfig{
 		Durable:       opts.Durable,
 		AckPolicy:     jetstream.AckExplicitPolicy,
-		AckWait:       30 * time.Second,
+		AckWait:       consumerAckWait,
 		DeliverPolicy: jetstream.DeliverAllPolicy,
 	}
 	if opts.Durable == "" {
@@ -114,13 +175,8 @@ func Consume(ctx context.Context, js jetstream.JetStream, f *Follower, opts Cons
 			}
 		}
 	}
-	delay := opts.RetryDelay
-	if delay <= 0 {
-		delay = 5 * time.Second
-	}
-	cc, err := cons.Consume(func(msg jetstream.Msg) {
-		handle(ctx, f, msg, delay, opts.Log)
-	}, jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
+	d := &dispatcher{ctx: ctx, f: f, opts: opts, queues: map[string]chan jetstream.Msg{}}
+	cc, err := cons.Consume(d.dispatch, jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
 		opts.Log.Warn().Err(err).Str("stream", Stream).Msg("Commit feed consumer error")
 	}))
 	if err != nil {
@@ -128,23 +184,105 @@ func Consume(ctx context.Context, js jetstream.JetStream, f *Follower, opts Cons
 	}
 	<-ctx.Done()
 	cc.Stop()
+	d.wg.Wait()
 	return ctx.Err()
 }
 
-func handle(ctx context.Context, f *Follower, msg jetstream.Msg, delay time.Duration, log zerolog.Logger) {
+// dispatcher hands each message to its org's worker, starting one when the
+// org has none. A worker with nothing to do for workerIdle exits, so orgs
+// named by junk leave nothing behind.
+type dispatcher struct {
+	ctx    context.Context
+	f      *Follower
+	opts   ConsumeOptions
+	mu     sync.Mutex
+	queues map[string]chan jetstream.Msg
+	wg     sync.WaitGroup
+}
+
+func (d *dispatcher) dispatch(msg jetstream.Msg) {
+	org, err := SubjectOrg(msg.Subject())
+	if err != nil {
+		d.opts.Log.Warn().Err(err).Str("subject", msg.Subject()).Msg("Commit refused")
+		_ = msg.Term()
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	q, ok := d.queues[org]
+	if !ok {
+		q = make(chan jetstream.Msg, orgQueue)
+		d.queues[org] = q
+		d.wg.Add(1)
+		go d.work(org, q)
+	}
+	select {
+	case q <- msg:
+	case <-d.ctx.Done():
+	}
+}
+
+func (d *dispatcher) work(org string, q chan jetstream.Msg) {
+	defer d.wg.Done()
+	idle := time.NewTimer(workerIdle)
+	defer idle.Stop()
+	for {
+		select {
+		case msg := <-q:
+			d.handle(msg)
+			idle.Reset(workerIdle)
+		case <-idle.C:
+			d.mu.Lock()
+			if len(q) == 0 {
+				delete(d.queues, org)
+				d.mu.Unlock()
+				return
+			}
+			d.mu.Unlock()
+			idle.Reset(workerIdle)
+		case <-d.ctx.Done():
+			return
+		}
+	}
+}
+
+func (d *dispatcher) handle(msg jetstream.Msg) {
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		t := time.NewTicker(inProgressEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				_ = msg.InProgress()
+			}
+		}
+	}()
+
 	e, err := decode(msg.Subject(), msg.Data())
 	if err == nil {
-		err = f.Receive(ctx, e)
+		err = d.f.Receive(d.ctx, e)
 	}
+	delivered := 1
+	if md, mdErr := msg.Metadata(); mdErr == nil {
+		delivered = int(md.NumDelivered)
+	}
+	log := d.opts.Log
 	switch {
 	case err == nil:
 		_ = msg.Ack()
 	case errors.Is(err, ErrInvalid), errors.Is(err, ErrHalted), errors.Is(err, ErrForked):
 		log.Warn().Err(err).Str("subject", msg.Subject()).Msg("Commit refused")
 		_ = msg.Term()
+	case delivered >= d.opts.maxDeliveries():
+		log.Warn().Err(err).Str("subject", msg.Subject()).Int("deliveries", delivered).Msg("Commit given up on; the org's next commit fills it from the host")
+		_ = msg.Term()
 	default:
-		log.Debug().Err(err).Str("subject", msg.Subject()).Msg("Commit not applied yet; retrying")
-		_ = msg.NakWithDelay(delay)
+		log.Debug().Err(err).Str("subject", msg.Subject()).Int("deliveries", delivered).Msg("Commit not applied yet; retrying")
+		_ = msg.NakWithDelay(d.opts.delay(delivered))
 	}
 }
 
