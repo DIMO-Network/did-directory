@@ -173,7 +173,9 @@ func Evaluate(ctx context.Context, p *Proof, anchors Anchors) (*delegation.Cover
 	}
 	keys := anchors.Keys
 	if keys == nil {
-		// The bundle names one key per org, the one the host signs with now.
+		// The bundle names one key per org, the one the host signs with now,
+		// so a proof whose commits span a rotation verifies only against
+		// the directory (DirectoryAnchors).
 		keys = make(map[string]repo.KeySchedule, len(p.Keys))
 		for org, key := range p.Keys {
 			keys[org] = repo.SingleKey(key)
@@ -299,12 +301,18 @@ func checkCommit(c *repo.Committed, keys map[string]repo.KeySchedule) error {
 		return fmt.Errorf("%w: no #dimo_org key for %s", ErrIncomplete, c.DID)
 	}
 	where := fmt.Sprintf("%s seq %d", c.DID, c.Seq)
-	key, ok := schedule.At(c.CommittedAt)
-	if !ok {
+	candidates := schedule.At(c.CommittedAt)
+	if len(candidates) == 0 {
 		return fmt.Errorf("%w: %s: no #dimo_org key in force at %s", ErrInvalid, where, c.CommittedAt.Format(time.RFC3339Nano))
 	}
-	if err := repo.Verify(&c.Commit, key); err != nil {
-		return fmt.Errorf("%w: %s: %v", ErrInvalid, where, err)
+	var sigErr error
+	for _, key := range candidates {
+		if sigErr = repo.Verify(&c.Commit, key); sigErr == nil {
+			break
+		}
+	}
+	if sigErr != nil {
+		return fmt.Errorf("%w: %s: %v", ErrInvalid, where, sigErr)
 	}
 	cid, err := c.Commit.CID()
 	if err != nil {

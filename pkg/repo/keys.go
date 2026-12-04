@@ -1,6 +1,9 @@
 package repo
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // KeyPeriod is one #dimo_org key of an org and the time from which it signed
 // the org's commits: the time the directory accepted the operation that
@@ -11,7 +14,7 @@ type KeyPeriod struct {
 }
 
 // KeySchedule is an org's #dimo_org keys in the order they were published.
-// A commit verifies against the key in force at its committedAt, so rotating
+// A commit verifies against the key in force at its committedAt (At), so rotating
 // the key does not invalidate the commits the old one signed (spec 2026-12-02
 // decision 42).
 //
@@ -24,19 +27,38 @@ type KeyPeriod struct {
 // "Forgery").
 type KeySchedule []KeyPeriod
 
+// KeyGrace widens each period at both ends, so a commit made within KeyGrace
+// of a rotation verifies against either key. committedAt comes from the
+// host's clock and a period's start from the registry's, and a host switches
+// keys only once the registry has accepted the rotation. It is the registry's
+// did.MaxClockSkew.
+const KeyGrace = 5 * time.Minute
+
 // SingleKey is a schedule of one key, in force at any time: what a verifier
 // holds when it takes a key from the host, or knows the org never rotated.
 func SingleKey(key string) KeySchedule { return KeySchedule{{Key: key}} }
 
-// At returns the key in force at t: the last one published at or before t.
-// There is none before the first, and none in a period that published none.
-func (s KeySchedule) At(t time.Time) (string, bool) {
-	key := ""
-	for _, p := range s {
-		if p.From.After(t) {
-			break
+// At returns the keys a commit made at t may be signed with: the one in force
+// at t, and within KeyGrace of a rotation the one on the other side of it. The
+// first key published is in force from the beginning, since a host signs an
+// org's commits from the moment the org registers on it, before the org
+// publishes the host's key. A period that published no key contributes none.
+// The order the periods are listed in does not matter.
+func (s KeySchedule) At(t time.Time) []string {
+	sorted := slices.Clone(s)
+	slices.SortStableFunc(sorted, func(a, b KeyPeriod) int { return a.From.Compare(b.From) })
+	var keys []string
+	for i, p := range sorted {
+		if p.Key == "" || slices.Contains(keys, p.Key) {
+			continue
 		}
-		key = p.Key
+		if i > 0 && t.Before(p.From.Add(-KeyGrace)) {
+			continue
+		}
+		if i+1 < len(sorted) && !t.Before(sorted[i+1].From.Add(KeyGrace)) {
+			continue
+		}
+		keys = append(keys, p.Key)
 	}
-	return key, key != ""
+	return keys
 }

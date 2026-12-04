@@ -62,9 +62,13 @@ func OrgKeys(ctx context.Context, dir AuditLog, org string) (repo.KeySchedule, e
 	if err != nil {
 		return nil, fmt.Errorf("audit log of %s: %w", org, err)
 	}
-	schedule, err := keySchedule(entries)
+	schedule, deactivated, err := keySchedule(entries)
 	if err != nil {
 		return nil, fmt.Errorf("audit log of %s: %w", org, err)
+	}
+	if deactivated {
+		// As before key schedules, when resolving the org answered 410.
+		return nil, fmt.Errorf("%s is deactivated: it vouches for nothing", org)
 	}
 	if len(schedule) == 0 {
 		return nil, fmt.Errorf("%s publishes no #%s key", org, OrgKeyID)
@@ -87,16 +91,18 @@ func OrgKey(doc *did.DIDDocument) (string, bool) {
 // whole DID state, so the key after each is the one it names. A period starts
 // when the registry accepted the operation that changed the key; a tombstone,
 // or an operation that drops the key, starts a period with none in force.
-func keySchedule(entries []json.RawMessage) (repo.KeySchedule, error) {
-	var s repo.KeySchedule
+//
+// deactivated reports that the last operation is a tombstone.
+func keySchedule(entries []json.RawMessage) (s repo.KeySchedule, deactivated bool, err error) {
 	for i, raw := range entries {
 		var e struct {
 			Operation did.Operation `json:"operation"`
 			CreatedAt time.Time     `json:"createdAt"`
 		}
 		if err := json.Unmarshal(raw, &e); err != nil {
-			return nil, fmt.Errorf("entry %d: %w", i, err)
+			return nil, false, fmt.Errorf("entry %d: %w", i, err)
 		}
+		deactivated = e.Operation.Type == did.OpTypeTombstone
 		key := ""
 		if e.Operation.Type != did.OpTypeTombstone {
 			key = e.Operation.VerificationMethods[OrgKeyID]
@@ -110,5 +116,5 @@ func keySchedule(entries []json.RawMessage) (repo.KeySchedule, error) {
 			s = append(s, repo.KeyPeriod{Key: key, From: e.CreatedAt})
 		}
 	}
-	return s, nil
+	return s, deactivated, nil
 }
