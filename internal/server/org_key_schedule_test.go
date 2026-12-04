@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/DIMO-Network/did-directory/internal/did"
 	"github.com/DIMO-Network/did-directory/pkg/client"
@@ -69,9 +70,8 @@ func TestDirectoryAnchorsFollowOrgKeyRotation(t *testing.T) {
 	assert.Equal(t, before, schedule[0].Key)
 	assert.Equal(t, after, schedule[1].Key)
 	assert.False(t, schedule[1].From.Before(schedule[0].From))
-	key, ok := schedule.At(schedule[1].From.Add(-1))
-	require.True(t, ok)
-	assert.Equal(t, before, key, "a commit just before the rotation was accepted is the old key's")
+	assert.Equal(t, []string{before}, schedule.At(schedule[1].From.Add(-repo.KeyGrace-time.Second)), "a commit made before the rotation is the old key's")
+	assert.Equal(t, []string{after}, schedule.At(schedule[1].From.Add(repo.KeyGrace)), "and one made after it the new key's")
 	require.NotNil(t, anchors.Control)
 	assert.Equal(t, vehicle, anchors.Control.DID)
 }

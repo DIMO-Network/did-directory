@@ -51,20 +51,26 @@ func VerifyLog(did string, log []Committed, keys KeySchedule) (map[string]Head, 
 		if err := delegation.ValidateRKey(c.RKey); err != nil {
 			return nil, fmt.Errorf("seq %d: %w", c.Seq, err)
 		}
-		didKey, ok := keys.At(c.CommittedAt)
-		if !ok {
+		candidates := keys.At(c.CommittedAt)
+		if len(candidates) == 0 {
 			return nil, fmt.Errorf("seq %d: no #dimo_org key in force at %s", c.Seq, c.CommittedAt.Format(time.RFC3339Nano))
 		}
-		pub, ok := decoded[didKey]
-		if !ok {
-			var err error
-			if pub, err = dimocrypto.DecodeDIDKey(didKey); err != nil {
-				return nil, fmt.Errorf("seq %d: decode did:key: %w", c.Seq, err)
+		var sigErr error
+		for _, didKey := range candidates {
+			pub, ok := decoded[didKey]
+			if !ok {
+				var err error
+				if pub, err = dimocrypto.DecodeDIDKey(didKey); err != nil {
+					return nil, fmt.Errorf("seq %d: decode did:key: %w", c.Seq, err)
+				}
+				decoded[didKey] = pub
 			}
-			decoded[didKey] = pub
+			if sigErr = verify(&c.Commit, pub); sigErr == nil {
+				break
+			}
 		}
-		if err := verify(&c.Commit, pub); err != nil {
-			return nil, fmt.Errorf("seq %d: %w", c.Seq, err)
+		if sigErr != nil {
+			return nil, fmt.Errorf("seq %d: %w", c.Seq, sigErr)
 		}
 		cid, err := c.Commit.CID()
 		if err != nil {

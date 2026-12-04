@@ -100,14 +100,28 @@ func TestProofAcrossKeyRotation(t *testing.T) {
 	_, err = Verify(ctx, p, Anchors{Keys: map[string]repo.KeySchedule{org: repo.SingleKey(rotated)}, Control: f.state})
 	assert.ErrorIs(t, err, ErrInvalid, "today's key alone does not verify what the old key signed")
 
-	// A tombstone on day 3 leaves no key in force after it, so the role
-	// committed on day 4 no longer verifies.
-	dir.logs[org] = []json.RawMessage{published(t, org, old, day(1).Add(-time.Hour)), published(t, org, "tombstone", day(3))}
+	// An update on day 3 that drops the key leaves none in force after it, so
+	// the role committed on day 4 no longer verifies.
+	dir.logs[org] = []json.RawMessage{published(t, org, old, day(1).Add(-time.Hour)), published(t, org, "", day(3))}
 	anchors, err = DirectoryAnchors(ctx, dir, p)
 	require.NoError(t, err)
 	assert.Equal(t, repo.KeySchedule{{Key: old, From: day(1).Add(-time.Hour)}, {From: day(3)}}, anchors.Keys[org])
 	_, err = Verify(ctx, p, anchors)
 	assert.ErrorIs(t, err, ErrInvalid)
+
+	// A deactivated org vouches for nothing, as before key schedules, when
+	// resolving it answered 410.
+	dir.logs[org] = []json.RawMessage{published(t, org, old, day(1).Add(-time.Hour)), published(t, org, "tombstone", day(20))}
+	_, err = DirectoryAnchors(ctx, dir, p)
+	assert.ErrorContains(t, err, "deactivated")
+
+	// The org registered on its host, which signed its first commits, and
+	// published the host's key only on day 2: the first key covers them.
+	dir.logs[org] = []json.RawMessage{published(t, org, "", day(0)), published(t, org, old, day(2)), published(t, org, rotated, day(3))}
+	anchors, err = DirectoryAnchors(ctx, dir, p)
+	require.NoError(t, err)
+	_, err = Verify(ctx, p, anchors)
+	require.NoError(t, err)
 
 	// An org that never published #dimo_org anchors nothing.
 	dir.logs[org] = []json.RawMessage{published(t, org, "", day(1))}
