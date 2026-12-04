@@ -58,27 +58,30 @@ func (m *movingControl) ControlState(_ context.Context, _ string) (*control.Stat
 	return st, nil
 }
 
-// The era answered is from the first control state the evaluation read for its
-// vehicle. A later read, for another vehicle or after a sale lands, does not
-// replace it, and a failed read leaves nothing to answer from.
-func TestControlWitnessKeepsFirstRead(t *testing.T) {
+// One /authorize request evaluates against one control state of its vehicle:
+// the first the witness read. Later reads of the vehicle get the same state, so
+// a cache that expires mid-request cannot pair the seller's coverage with the
+// buyer's era, nor one attempt of an anyGrant search with another's. Another
+// vehicle's reads pass through, and a failed read pins nothing.
+func TestControlWitnessPinsFirstRead(t *testing.T) {
 	ctx := t.Context()
 	seller := &control.State{DID: "car", Eras: []control.Era{{Number: 0}}}
 	buyer := &control.State{DID: "car", Eras: []control.Era{{Number: 0, End: tp(day(2))}, {Number: 1, Start: tp(day(2))}}}
 
-	// Reads in order: another vehicle (answered with the buyer's era, which
-	// must not stick), then the car as the evaluation started, then the car
-	// again after the sale landed.
 	w := &controlWitness{Resolver: &movingControl{states: []*control.State{buyer, seller, buyer}}, vehicle: "car"}
-	_, err := w.ControlState(ctx, "other-car")
+	got, err := w.ControlState(ctx, "other-car")
 	require.NoError(t, err)
-	assert.Nil(t, w.state, "another vehicle's state is not this answer's")
-	_, err = w.ControlState(ctx, "car")
+	assert.Same(t, buyer, got, "another vehicle's read passes through")
+	assert.Nil(t, w.state, "and is not this answer's")
+	got, err = w.ControlState(ctx, "car")
 	require.NoError(t, err)
-	_, err = w.ControlState(ctx, "car")
+	assert.Same(t, seller, got)
+	got, err = w.ControlState(ctx, "car")
 	require.NoError(t, err)
-	assert.Equal(t, uint64(1), *eraAt(buyer, day(3)), "the later read would have answered era 1")
-	assert.Equal(t, uint64(0), *eraAt(w.state, day(3)), "the answer keeps the state the coverage started from")
+	assert.Same(t, seller, got, "the sale that landed mid-request is not seen until the next one")
+	era := eraAt(w.state, day(3))
+	require.NotNil(t, era)
+	assert.Equal(t, uint64(0), *era)
 
 	failed := &controlWitness{Resolver: &movingControl{}, vehicle: "car"}
 	_, err = failed.ControlState(ctx, "car")
@@ -141,13 +144,33 @@ func TestAuthorizeAnswersEra(t *testing.T) {
 	require.True(t, ok, body)
 	assert.Equal(t, uint64(1), era)
 
-	// Scrapped: no era is in force, and the answer says so by carrying none,
-	// even before the tombstone's effectiveAt closes the final era.
+	// An anyGrant answer carries the era too.
+	status, body = h.authorizeAny(insurer, car, "telemetry:read")
+	require.Equal(t, http.StatusOK, status, body)
+	era, ok = eraOf(t, body)
+	require.True(t, ok, body)
+	assert.Equal(t, uint64(1), era)
+
+	// Scrapped, as the directory resolves a tombstone: the final era closes at
+	// its effectiveAt. Until then that era is in force, and the evaluator
+	// still answers from it (a controller's live abilities included), so the
+	// answer binds the token to it and the data service cuts it off when the
+	// era closes.
 	h.directory.mu.Lock()
 	sold := h.directory.states[car]
 	h.directory.mu.Unlock()
-	h.directory.set(car, &control.State{DID: car, Eras: sold.Eras, Deactivated: true})
-	status, body = h.authorize(day(16), "", org, car, "telemetry:read")
+	scrapped := &control.State{DID: car, Eras: append([]control.Era(nil), sold.Eras...), Deactivated: true}
+	scrapped.Eras[len(scrapped.Eras)-1].End = tp(day(16))
+	h.directory.set(car, scrapped)
+	status, body = h.authorize(day(16).Add(-time.Minute), "", org, car, "telemetry:read")
+	require.Equal(t, http.StatusOK, status, body)
+	era, ok = eraOf(t, body)
+	require.True(t, ok, "the final era is in force until the tombstone takes effect: %v", body)
+	assert.Equal(t, uint64(1), era)
+
+	// Once it takes effect no era is in force, and the answer says so by
+	// carrying none.
+	status, body = h.authorize(day(17), "", org, car, "telemetry:read")
 	require.Equal(t, http.StatusOK, status, body, "the seller keeps its era's history")
 	_, ok = eraOf(t, body)
 	assert.False(t, ok, "a deactivated vehicle has no era in force: %v", body)
