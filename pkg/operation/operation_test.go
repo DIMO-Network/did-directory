@@ -64,3 +64,21 @@ func TestAppProfile(t *testing.T) {
 	_, err = operation.AppProfile(doc)
 	assert.Error(t, err)
 }
+
+// A car's document (it has dimoControl) carries no profile, and a document
+// that lists a service id twice is refused, as the SDK's appProfile does.
+func TestAppProfile_ControlledAndDuplicates(t *testing.T) {
+	app := did.ServiceEntry{ID: "#dimo_app", Type: "DimoApp", ServiceEndpoint: "Fleet Example"}
+
+	car := &operation.Document{Service: []did.ServiceEntry{app}, DimoControl: &did.ControlSummary{ControlCommitment: "c"}}
+	_, err := operation.AppProfile(car)
+	assert.Error(t, err)
+	car.Service = nil
+	p, err := operation.AppProfile(car)
+	require.NoError(t, err)
+	assert.Nil(t, p)
+
+	twice := &operation.Document{Service: []did.ServiceEntry{app, {ID: "#dimo_app", Type: "DimoApp", ServiceEndpoint: "Other"}}}
+	_, err = operation.AppProfile(twice)
+	assert.Error(t, err)
+}

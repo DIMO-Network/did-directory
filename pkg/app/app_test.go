@@ -181,7 +181,7 @@ func TestValidateServices(t *testing.T) {
 }
 
 func TestReadProfile(t *testing.T) {
-	p, err := ReadProfile([]Service{svc("#dimo_org_host", "DimoOrgHost", "https://h.example")})
+	p, err := ReadProfile([]Service{svc("#dimo_org_host", "DimoOrgHost", "https://h.example")}, false)
 	require.NoError(t, err)
 	assert.Nil(t, p, "no dimo_app means no profile")
 
@@ -189,16 +189,45 @@ func TestReadProfile(t *testing.T) {
 		svc("#dimo_redirect_2", "DimoRedirectUri", "http://localhost:8787/cb"),
 		svc("#dimo_app", "DimoApp", "Fleet Example"),
 		svc("#dimo_redirect_1", "DimoRedirectUri", "https://fleet.example/cb"),
-	})
+	}, false)
 	require.NoError(t, err)
 	assert.Equal(t, &Profile{Name: "Fleet Example", RedirectURIs: []string{"https://fleet.example/cb", "http://localhost:8787/cb"}}, p, "redirects in id order")
 
-	p, err = ReadProfile([]Service{svc("dimo_app", "DimoApp", "Solo")})
+	p, err = ReadProfile([]Service{svc("dimo_app", "DimoApp", "Solo")}, false)
 	require.NoError(t, err)
 	assert.Equal(t, &Profile{Name: "Solo", RedirectURIs: []string{}}, p)
 
-	_, err = ReadProfile([]Service{svc("dimo_app", "DimoApp", " padded ")})
+	_, err = ReadProfile([]Service{svc("dimo_app", "DimoApp", " padded ")}, false)
 	assert.Error(t, err, "a present profile that breaks the rules is an error, not nil")
-	_, err = ReadProfile([]Service{svc("dimo_app", "DimoApp", "A"), svc("dimo_redirect_1", "DimoRedirectUri", "http://example.com")})
+	_, err = ReadProfile([]Service{svc("dimo_app", "DimoApp", "A"), svc("dimo_redirect_1", "DimoRedirectUri", "http://example.com")}, false)
 	assert.Error(t, err)
+}
+
+// A document lists its services, so an id can appear twice, which an
+// operation's map cannot hold; and a controlled DID's document (a car's) may
+// carry no profile. Both are refused, as the SDK's appProfile refuses them.
+func TestReadProfile_DuplicatesAndControlled(t *testing.T) {
+	for label, services := range map[string][]Service{
+		"dimo_app twice": {svc("#dimo_app", "DimoApp", "Fleet"), svc("#dimo_app", "DimoApp", "Other")},
+		"a redirect twice, with and without #": {
+			svc("#dimo_app", "DimoApp", "Fleet"),
+			svc("#dimo_redirect_1", "DimoRedirectUri", "https://a.example/cb"),
+			svc("dimo_redirect_1", "DimoRedirectUri", "https://b.example/cb"),
+		},
+		"another service twice": {
+			svc("#dimo_app", "DimoApp", "Fleet"),
+			svc("#storage", "DimoStorageNode", "https://a.example"), svc("#storage", "DimoStorageNode", "https://b.example"),
+		},
+	} {
+		t.Run(label, func(t *testing.T) {
+			_, err := ReadProfile(services, false)
+			assert.Error(t, err)
+		})
+	}
+
+	_, err := ReadProfile([]Service{svc("#dimo_app", "DimoApp", "Fleet")}, true)
+	assert.Error(t, err, "a controlled DID carries no profile")
+	p, err := ReadProfile([]Service{svc("#dimo_org_host", "DimoOrgHost", "https://h.example")}, true)
+	require.NoError(t, err)
+	assert.Nil(t, p, "no dimo_app is no profile, controlled or not")
 }

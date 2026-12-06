@@ -216,24 +216,28 @@ func ValidateServices(services []Service, controlled bool) error {
 }
 
 // ReadProfile returns the profile services carry: nil when there is no
-// dimo_app service, an error when a profile is present and breaks the rules.
-// A service id may carry a leading '#', as in a resolved document.
-func ReadProfile(services []Service) (*Profile, error) {
+// dimo_app service, an error when a profile is present and breaks the rules,
+// when any service id appears twice, or when the DID is controlled (a car,
+// whose resolved document has dimoControl), which may carry no profile. A
+// service id may carry a leading '#', as in a resolved document. The SDK's
+// appProfile reads the same way.
+func ReadProfile(services []Service, controlled bool) (*Profile, error) {
 	clean := make([]Service, len(services))
 	for i, s := range services {
 		s.ID = strings.TrimPrefix(s.ID, "#")
 		clean[i] = s
 	}
-	hasApp := false
-	for _, s := range clean {
-		if s.ID == ServiceID {
-			hasApp = true
-		}
-	}
-	if !hasApp {
+	if !slices.ContainsFunc(clean, func(s Service) bool { return s.ID == ServiceID }) {
 		return nil, nil
 	}
-	if err := ValidateServices(clean, false); err != nil {
+	ids := make(map[string]struct{}, len(clean))
+	for _, s := range clean {
+		if _, dup := ids[s.ID]; dup {
+			return nil, fmt.Errorf("service %q is listed twice", s.ID)
+		}
+		ids[s.ID] = struct{}{}
+	}
+	if err := ValidateServices(clean, controlled); err != nil {
 		return nil, err
 	}
 	byID := map[string]string{}
