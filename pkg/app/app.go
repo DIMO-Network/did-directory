@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -37,6 +38,9 @@ const (
 
 	// MaxNameRunes bounds the name, in Unicode code points.
 	MaxNameRunes = 64
+	// MaxMarkRun is how many marks (Unicode category M) may follow one
+	// another in a name.
+	MaxMarkRun = 4
 	// MaxRedirectURIBytes bounds a redirect URI.
 	MaxRedirectURIBytes = 512
 )
@@ -66,9 +70,20 @@ type Profile struct {
 	RedirectURIs []string
 }
 
-// ValidateAppName returns nil for a valid app name: valid UTF-8 of 1 to 64
-// code points, equal to its own trim, with no code point of category Cc, Cf
-// (which holds bidi overrides and zero-width characters), Zl or Zp.
+// blankFillers are code points that render as nothing but are not in a
+// category the name rule refuses: the Hangul fillers (letters) and the blank
+// Braille pattern (a symbol).
+var blankFillers = [...]rune{0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800}
+
+// ValidateAppName returns nil for a valid app name:
+//   - valid UTF-8 of 1 to 64 code points, equal to its own trim;
+//   - no code point of category Cc, Cf (which holds bidi overrides and
+//     zero-width characters), Zl or Zp, and none of U+115F, U+1160, U+3164,
+//     U+FFA0 or U+2800;
+//   - at least one code point of a letter (L) or number (N) category;
+//   - not starting with a mark (M), and at most 4 marks in a row.
+//
+// The SDK's validateAppName applies the same rules.
 func ValidateAppName(name string) error {
 	if !utf8.ValidString(name) {
 		return errors.New("app name must be valid UTF-8")
@@ -80,10 +95,30 @@ func ValidateAppName(name string) error {
 	if strings.TrimSpace(name) != name {
 		return errors.New("app name must not start or end with whitespace")
 	}
-	for _, r := range name {
+	letterOrNumber, marks := false, 0
+	for i, r := range name {
 		if unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp) {
 			return fmt.Errorf("app name must not contain the control or format character U+%04X", r)
 		}
+		if slices.Contains(blankFillers[:], r) {
+			return fmt.Errorf("app name must not contain the blank filler U+%04X", r)
+		}
+		if unicode.IsMark(r) {
+			if i == 0 {
+				return errors.New("app name must not start with a combining mark")
+			}
+			if marks++; marks > MaxMarkRun {
+				return fmt.Errorf("app name must not have more than %d combining marks in a row", MaxMarkRun)
+			}
+		} else {
+			marks = 0
+		}
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			letterOrNumber = true
+		}
+	}
+	if !letterOrNumber {
+		return errors.New("app name must contain a letter or a number")
 	}
 	return nil
 }

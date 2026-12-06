@@ -46,6 +46,43 @@ func TestValidateAppName(t *testing.T) {
 	}
 }
 
+// The rules added after review (spec §1): a letter or a number somewhere, no
+// mark first, at most four marks in a row, and none of the blank-looking
+// fillers. The SDK's validateAppName must agree on every case.
+func TestValidateAppName_BlankAndMarkRules(t *testing.T) {
+	bad := map[string]string{
+		"lone U+3164 Hangul filler":           "\u3164",
+		"lone U+2800 blank Braille":           "\u2800",
+		"lone U+115F Hangul choseong filler":  "\u115f",
+		"lone U+1160 Hangul jungseong filler": "\u1160",
+		"lone U+FFA0 halfwidth Hangul filler": "\uffa0",
+		"a filler inside a name":              "Fleet\u3164Example",
+		"blank Braille after a name":          "Fleet\u2800",
+		"lone U+0301 combining acute":         "\u0301",
+		"lone U+034F grapheme joiner":         "\u034f",
+		"lone U+17B4 Khmer vowel":             "\u17b4",
+		"a mark first":                        "\u0301Fleet",
+		"a then 63 combining acutes":          "a" + strings.Repeat("\u0301", 63),
+		"five marks in a row":                 "a" + strings.Repeat("\u0301", 5),
+		"no letter or number":                 "!!!",
+		"emoji only":                          "\U0001F697",
+	}
+	for name, v := range bad {
+		t.Run("refuses "+name, func(t *testing.T) { assert.Error(t, ValidateAppName(v)) })
+	}
+	ok := map[string]string{
+		"Vietnamese, two marks on one letter": "Vie\u0323\u0302t Nam",
+		"Devanagari क्ष":                      "\u0915\u094d\u0937",
+		"Fleet 42":                            "Fleet 42",
+		"four marks in a row":                 "a" + strings.Repeat("\u0301", 4),
+		"a number alone":                      "42",
+		"a letter after punctuation":          "!a",
+	}
+	for name, v := range ok {
+		t.Run("accepts "+name, func(t *testing.T) { assert.NoError(t, ValidateAppName(v)) })
+	}
+}
+
 func TestValidateRedirectURI(t *testing.T) {
 	ok := []string{
 		"https://fleet.example/cb",
