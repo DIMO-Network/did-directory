@@ -9,6 +9,7 @@ import (
 	"time"
 
 	dimocrypto "github.com/DIMO-Network/did-directory/internal/crypto"
+	"github.com/DIMO-Network/did-directory/pkg/app"
 	"github.com/DIMO-Network/did-directory/pkg/control"
 	"github.com/DIMO-Network/did-directory/pkg/didkey"
 )
@@ -208,6 +209,12 @@ func validateLimits(op *Operation) error {
 // validateStateShape enforces the controlled/uncontrolled invariants on a
 // state-carrying operation.
 func validateStateShape(op *Operation) error {
+	// The app profile rules, which are the directory's first service rules. A
+	// controlled DID is refused any app service, which also covers a
+	// dimo_transfer (it always carries a commitment).
+	if err := validateAppServices(op); err != nil {
+		return err
+	}
 	if op.ControlCommitment == nil {
 		if len(op.VerificationMethods) == 0 {
 			return errors.New("operation must have at least one verification method")
@@ -222,6 +229,18 @@ func validateStateShape(op *Operation) error {
 		return errors.New("controlled DIDs must not have verification methods")
 	}
 	return nil
+}
+
+// validateAppServices checks the app profile services of op (see package app):
+// the same rules on a create, a plc update and a transfer, and so on a mirror's
+// replay of them.
+func validateAppServices(op *Operation) error {
+	services := make([]app.Service, 0, len(op.Services))
+	for _, id := range slices.Sorted(maps.Keys(op.Services)) {
+		s := op.Services[id]
+		services = append(services, app.Service{ID: id, Type: s.Type, Endpoint: s.Endpoint})
+	}
+	return app.ValidateServices(services, op.IsControlled())
 }
 
 // ValidateUpdate checks that an update operation is well-formed on its own,

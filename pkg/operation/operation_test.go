@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/DIMO-Network/did-directory/internal/did"
 	"github.com/DIMO-Network/did-directory/pkg/didkey"
 	"github.com/DIMO-Network/did-directory/pkg/operation"
 )
@@ -42,4 +43,24 @@ func TestSign_GenesisDerivesADIDAndVerifies(t *testing.T) {
 	pub, err := didkey.Decode(didKey)
 	require.NoError(t, err)
 	assert.NoError(t, pub.Verify(data, op.Sig), "the rotation key's signature covers the unsigned operation")
+}
+
+func TestAppProfile(t *testing.T) {
+	doc := &operation.Document{Service: []did.ServiceEntry{
+		{ID: "#dimo_org_host", Type: "DimoOrgHost", ServiceEndpoint: "https://h.example"},
+		{ID: "#dimo_app", Type: "DimoApp", ServiceEndpoint: "Fleet Example"},
+		{ID: "#dimo_redirect_1", Type: "DimoRedirectUri", ServiceEndpoint: "https://fleet.example/cb"},
+	}}
+	p, err := operation.AppProfile(doc)
+	require.NoError(t, err)
+	assert.Equal(t, "Fleet Example", p.Name)
+	assert.Equal(t, []string{"https://fleet.example/cb"}, p.RedirectURIs)
+
+	p, err = operation.AppProfile(&operation.Document{})
+	require.NoError(t, err)
+	assert.Nil(t, p)
+
+	doc.Service[1].ServiceEndpoint = "Fleet​"
+	_, err = operation.AppProfile(doc)
+	assert.Error(t, err)
 }
