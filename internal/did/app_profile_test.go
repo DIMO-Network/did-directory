@@ -27,9 +27,26 @@ func appGenesis(t *testing.T, services map[string]Service) *Operation {
 	return op
 }
 
+// acceptCreate and acceptUpdate are what the directory runs on a new
+// operation: the checks stored history is also held to, then the app profile
+// rules, which apply only to a new operation.
+func acceptCreate(op *Operation) error {
+	if err := ValidateCreate(op); err != nil {
+		return err
+	}
+	return ValidateAppProfile(op)
+}
+
+func acceptUpdate(op *Operation) error {
+	if err := ValidateUpdate(op); err != nil {
+		return err
+	}
+	return ValidateAppProfile(op)
+}
+
 func TestAppProfile_CreateAccepted(t *testing.T) {
 	op := appGenesis(t, appServices())
-	require.NoError(t, ValidateCreate(op))
+	require.NoError(t, acceptCreate(op))
 
 	d, err := DeriveFromGenesis(op)
 	require.NoError(t, err)
@@ -75,7 +92,11 @@ func TestAppProfile_CreateRefusals(t *testing.T) {
 	}
 	for label, services := range cases {
 		t.Run(label, func(t *testing.T) {
-			assert.Error(t, ValidateCreate(appGenesis(t, services)))
+			op := appGenesis(t, services)
+			assert.Error(t, acceptCreate(op))
+			// Stored history is not held to the profile rules: an operation
+			// accepted before they existed still replays.
+			assert.NoError(t, ValidateCreate(op))
 		})
 	}
 }
@@ -87,10 +108,10 @@ func TestAppProfile_ElevenRedirects(t *testing.T) {
 	for i, id := range ids {
 		services[id] = Service{Type: "DimoRedirectUri", Endpoint: "https://fleet.example/" + string(rune('a'+i))}
 	}
-	require.NoError(t, ValidateCreate(appGenesis(t, services)), "ten is the cap")
+	require.NoError(t, acceptCreate(appGenesis(t, services)), "ten is the cap")
 
 	services["dimo_redirect_11"] = Service{Type: "DimoRedirectUri", Endpoint: "https://fleet.example/k"}
-	err := ValidateCreate(appGenesis(t, services))
+	err := acceptCreate(appGenesis(t, services))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "dimo_redirect_11")
 }
@@ -101,10 +122,11 @@ func TestAppProfile_PlcUpdate(t *testing.T) {
 	op.RotationKeys = []string{didKey}
 	op.VerificationMethods = map[string]string{"signing": didKey}
 	op.Services = appServices()
-	require.NoError(t, ValidateUpdate(op))
+	require.NoError(t, acceptUpdate(op))
 
 	op.Services["dimo_redirect_1"] = Service{Type: "DimoRedirectUri", Endpoint: "http://example.com/cb"}
-	assert.Error(t, ValidateUpdate(op))
+	assert.Error(t, acceptUpdate(op))
+	assert.NoError(t, ValidateUpdate(op), "not a rule for stored history")
 }
 
 // An app profile on a controlled DID (a car) is refused in a create, in a
@@ -112,12 +134,12 @@ func TestAppProfile_PlcUpdate(t *testing.T) {
 func TestAppProfile_RefusedOnControlledDID(t *testing.T) {
 	car := controlledGenesis(t)
 	car.Services = appServices()
-	err := ValidateCreate(car)
+	err := acceptCreate(car)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "controlled")
 
 	car.Services = map[string]Service{"dimo_app": {Type: "DimoApp", Endpoint: "Fleet"}}
-	assert.Error(t, ValidateCreate(car), "a name alone is refused too")
+	assert.Error(t, acceptCreate(car), "a name alone is refused too")
 
 	// A plc update of a car.
 	upd := updateOfType(t, OpTypeCreate)
@@ -125,18 +147,18 @@ func TestAppProfile_RefusedOnControlledDID(t *testing.T) {
 	upd.RotationKeys = []string{didKey}
 	upd.ControlCommitment = ptr(testCommitment(t, "did:dimo:avis", 0))
 	upd.Services = appServices()
-	assert.Error(t, ValidateUpdate(upd))
+	assert.Error(t, acceptUpdate(upd))
 	upd.Services = map[string]Service{}
-	assert.NoError(t, ValidateUpdate(upd), "the same update with no app services is fine")
+	assert.NoError(t, acceptUpdate(upd), "the same update with no app services is fine")
 
 	// A transfer.
 	for _, typ := range []string{OpTypeTransfer, OpTypeRevokeSince} {
 		op := updateOfType(t, typ)
 		op.RotationKeys = []string{didKey}
 		op.Services = appServices()
-		assert.Error(t, ValidateUpdate(op), typ)
+		assert.Error(t, acceptUpdate(op), typ)
 		op.Services = map[string]Service{}
-		assert.NoError(t, ValidateUpdate(op), typ)
+		assert.NoError(t, acceptUpdate(op), typ)
 	}
 }
 
@@ -145,5 +167,12 @@ func TestAppProfile_OtherServicesAreNotChecked(t *testing.T) {
 		"storage":       {Type: "DimoStorageNode", Endpoint: "https://node7.dimo.zone"},
 		"dimo_org_host": {Type: "DimoOrgHost", Endpoint: "https://orghost.dimo.zone"},
 	})
-	assert.NoError(t, ValidateCreate(op))
+	assert.NoError(t, acceptCreate(op))
+}
+
+// A tombstone carries no state, so it has no profile to check.
+func TestAppProfile_TombstoneHasNoProfile(t *testing.T) {
+	op := updateOfType(t, OpTypeTombstone)
+	op.Services = map[string]Service{"dimo_app": {Type: "Other", Endpoint: ""}}
+	assert.NoError(t, ValidateAppProfile(op))
 }

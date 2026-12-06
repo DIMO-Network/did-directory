@@ -35,7 +35,7 @@ func realDirectory(t *testing.T) (*client.Client, store.Store) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			acc, err := v.Check(r.Context(), d, &op, time.Now().UTC())
+			acc, err := v.CheckSubmission(r.Context(), d, &op, time.Now().UTC())
 			if rej, ok := handlers.IsRejection(err); ok {
 				w.WriteHeader(rej.Status)
 				_ = json.NewEncoder(w).Encode(rej.Body)

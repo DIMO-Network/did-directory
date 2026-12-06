@@ -209,12 +209,6 @@ func validateLimits(op *Operation) error {
 // validateStateShape enforces the controlled/uncontrolled invariants on a
 // state-carrying operation.
 func validateStateShape(op *Operation) error {
-	// The app profile rules, which are the directory's first service rules. A
-	// controlled DID is refused any app service, which also covers a
-	// dimo_transfer (it always carries a commitment).
-	if err := validateAppServices(op); err != nil {
-		return err
-	}
 	if op.ControlCommitment == nil {
 		if len(op.VerificationMethods) == 0 {
 			return errors.New("operation must have at least one verification method")
@@ -231,10 +225,19 @@ func validateStateShape(op *Operation) error {
 	return nil
 }
 
-// validateAppServices checks the app profile services of op (see package app):
-// the same rules on a create, a plc update and a transfer, and so on a mirror's
-// replay of them.
-func validateAppServices(op *Operation) error {
+// ValidateAppProfile checks the app profile services of op (package app), the
+// directory's first service rules: the same on a create, a plc update, a
+// transfer and a revoke_since, and a controlled DID may carry none. A
+// tombstone carries no state and passes.
+//
+// It applies only when the directory accepts a new operation, never to stored
+// history: ValidateCreate, ValidateUpdate and ValidateTransition do not run it,
+// so a mirror replaying an operation the registry accepted before these rules
+// existed does not halt on it. Readers check a profile when they read it.
+func ValidateAppProfile(op *Operation) error {
+	if op.IsTombstone() {
+		return nil
+	}
 	services := make([]app.Service, 0, len(op.Services))
 	for _, id := range slices.Sorted(maps.Keys(op.Services)) {
 		s := op.Services[id]

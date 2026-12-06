@@ -1,7 +1,8 @@
 // Package app is the profile an app publishes in its own DID document: its
 // name and the redirect URIs it signs people in to. The directory enforces
-// these rules on every operation it accepts, and a service that reads a
-// profile (the login, dauth) uses the same checks.
+// these rules on every new operation it accepts (not on stored history a
+// mirror replays), and a service that reads a profile (the login) uses the
+// same checks when it reads one.
 //
 // The profile is carried in the DID's services:
 //

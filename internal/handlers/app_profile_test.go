@@ -117,40 +117,83 @@ func TestSubmit_AppProfile(t *testing.T) {
 	assert.Contains(t, string(body), "invalid create operation")
 }
 
-// The mirror runs Validator.Check on every replicated operation, so it
-// refuses an operation the directory refuses, and takes one it takes.
+// The app profile rules apply when the directory accepts a new operation
+// (CheckSubmission, POST /:did), not to stored history a mirror replays
+// (CheckReplay): an operation the registry accepted before the rules existed
+// must not halt a mirror. Everything else is the same on both paths.
 func TestValidator_AppProfile(t *testing.T) {
 	v := NewValidator(store.NewMemoryStore(), 0)
 	k := newAppKey(t)
 
 	op, d := k.genesis(t, appServices("Fleet Example", "https://fleet.example/cb"))
-	acc, err := v.Check(context.Background(), d, op, time.Now())
-	require.NoError(t, err)
-	assert.True(t, acc.Genesis)
+	for _, check := range []func(context.Context, string, *did.Operation, time.Time) (*Accepted, error){v.CheckSubmission, v.CheckReplay} {
+		acc, err := check(context.Background(), d, op, time.Now())
+		require.NoError(t, err)
+		assert.True(t, acc.Genesis)
+	}
 
 	for label, services := range map[string]map[string]did.Service{
-		"http on example.com": appServices("Fleet", "http://example.com/cb"),
-		"fragment":            appServices("Fleet", "https://fleet.example/cb#frag"),
-		"userinfo":            appServices("Fleet", "https://u@fleet.example/cb"),
-		"zero-width name":     appServices("Fleet​Example", "https://fleet.example/cb"),
-		"redirect, no app":    {"dimo_redirect_1": {Type: "DimoRedirectUri", Endpoint: "https://fleet.example/cb"}},
+		"http on example.com":      appServices("Fleet", "http://example.com/cb"),
+		"fragment":                 appServices("Fleet", "https://fleet.example/cb#frag"),
+		"userinfo":                 appServices("Fleet", "https://u@fleet.example/cb"),
+		"zero-width name":          appServices("Fleet​Example", "https://fleet.example/cb"),
+		"redirect, no app":         {"dimo_redirect_1": {Type: "DimoRedirectUri", Endpoint: "https://fleet.example/cb"}},
+		"dimo_app of another type": {"dimo_app": {Type: "Other", Endpoint: "Fleet"}},
 	} {
 		t.Run(label, func(t *testing.T) {
 			bad, bd := newAppKey(t).genesis(t, services)
-			_, err := v.Check(context.Background(), bd, bad, time.Now())
+			_, err := v.CheckSubmission(context.Background(), bd, bad, time.Now())
 			rej, ok := IsRejection(err)
 			require.True(t, ok, "%v", err)
 			assert.Equal(t, http.StatusBadRequest, rej.Status)
+			assert.Contains(t, rej.Body["error"], "invalid create operation")
+
+			acc, err := v.CheckReplay(context.Background(), bd, bad, time.Now())
+			require.NoError(t, err, "stored history replays")
+			assert.True(t, acc.Genesis)
 		})
 	}
+
+	t.Run("replay still holds every other check", func(t *testing.T) {
+		bad, bd := newAppKey(t).genesis(t, appServices("Fleet", "http://example.com/cb"))
+		bad.AlsoKnownAs = []string{"at://mallory"} // after signing
+		_, err := v.CheckReplay(context.Background(), bd, bad, time.Now())
+		_, ok := IsRejection(err)
+		assert.True(t, ok, "%v", err)
+	})
 
 	t.Run("localhost, 127.0.0.1 and [::1] over http", func(t *testing.T) {
 		for _, uri := range []string{"http://localhost:8787/cb", "http://127.0.0.1:1/cb", "http://[::1]:1/cb"} {
 			ok, od := newAppKey(t).genesis(t, appServices("Fleet", uri))
-			_, err := v.Check(context.Background(), od, ok, time.Now())
+			_, err := v.CheckSubmission(context.Background(), od, ok, time.Now())
 			assert.NoError(t, err, uri)
 		}
 	})
+}
+
+// An update that a new submission refuses replays too, after a genesis that
+// carried no profile.
+func TestValidator_AppProfileUpdateReplays(t *testing.T) {
+	st := store.NewMemoryStore()
+	v := NewValidator(st, 0)
+	k := newAppKey(t)
+	gen, d := k.genesis(t, map[string]did.Service{})
+	acc, err := v.CheckSubmission(context.Background(), d, gen, time.Now())
+	require.NoError(t, err)
+	_, err = st.AppendAfter(context.Background(), d, "", acc.CID, gen)
+	require.NoError(t, err)
+
+	upd := k.sign(t, &did.Operation{
+		Type: did.OpTypeCreate, RotationKeys: []string{k.did},
+		VerificationMethods: map[string]string{"signing": k.did}, AlsoKnownAs: []string{},
+		Services: appServices("Fleet", "http://example.com/cb"), Prev: &acc.CID,
+	})
+	_, err = v.CheckSubmission(context.Background(), d, upd, time.Now())
+	rej, ok := IsRejection(err)
+	require.True(t, ok, "%v", err)
+	assert.Contains(t, rej.Body["error"], "invalid update operation")
+	_, err = v.CheckReplay(context.Background(), d, upd, time.Now())
+	assert.NoError(t, err)
 }
 
 // A car carries a control commitment: any app service on it is refused in the
