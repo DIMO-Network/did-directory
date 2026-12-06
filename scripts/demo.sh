@@ -672,14 +672,16 @@ echo ""
 step "FinancialCo's lien, over financed..."
 info "Revocable only by the lender and dropped on transfer. Only an attested"
 info "operator may issue such a record, and it waits for a second approval:"
-info "the org writes it, Carol approves. The lender could not approve its own."
+info "the org writes it, Carol approves. The lender holds no role in RentalCo,"
+info "so the pending write is outside its reach: the host answers 404, as for an"
+info "unknown id, and the id tells it nothing about what the write covers."
 REC=$(grant "$RENTAL_CO" "$FINANCIAL_CO" "{\"tag\":\"$FINANCED\"}" "location:precise,health:read" lien \
         '{"dimo:revocableBy":"to","dimo:afterTransfer":"drop"}')
 host PUT "/orgs/$RENTAL_CO/network.dimo.delegation/financialco" "$RENTAL_CO_TOKEN" "$REC"
 expect 202 "lien parked: $(echo "$BODY" | jq -r '.reasons | join(", ")')"
 PENDING=$(echo "$BODY" | jq -r .pending)
 host POST "/orgs/$RENTAL_CO/pending/$PENDING/approve" "$(signin "$FINANCIAL_CO" approve)"
-expect 403 "the lender may not approve it: $(echo "$BODY" | jq -r .error)"
+expect 404 "the lender may not approve it, nor learn it exists: $(echo "$BODY" | jq -r .error)"
 approve "$RENTAL_CO" "$PENDING" "$CAROL" "Carol approves the lien"
 FINANCIAL_CO_URI="at://$RENTAL_CO/network.dimo.delegation/financialco"
 
@@ -945,7 +947,7 @@ RENTER_TOKEN=$(signin "$RENTER")
 host GET "/orgs/$RENTAL_CO/delegations/$BOOKING:rental:history/proof?vehicle=$CAR1" "$RENTER_TOKEN"
 expect 200 "proof fetched ($(echo "$BODY" | jq '.commits | length') commits)"
 echo "$BODY" >"$DEMO_DIR/proof.json"
-echo "$BODY" | jq '{delegation, at, keys, commits: [.commits[] | "\(.collection)/\(.rkey) \(.op) by \(.committedBy // "the org")"]}' | show
+echo "$BODY" | jq '{delegation, at, keys, commits: [.commits[] | "\(.collection)/\(.rkey) \(.op) by \(if (.committedBy // "") == "" then "the org" else .committedBy end)"]}' | show
 
 pause
 if [ "$REMOTE" = 1 ]; then
