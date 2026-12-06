@@ -54,13 +54,73 @@ func buildAppCreate(name string, redirects []string) (createOptions, error) {
 	return createOptions{Services: services}, nil
 }
 
+// walletKeyID is the verification method a person's DID carries; an org's
+// carries OrgKeyID. Neither may take an app profile: an app is its own DID.
+const walletKeyID = "wallet"
+
+// checkAppHead refuses a head that cannot take an app profile, as the SDK's
+// buildAppUpdate does. It must be an app already (it has dimo_app and passes
+// checkAppDID), or a plain DID: a live plc_operation with no control
+// commitment, no services at all, and no #wallet (a person's) or #dimo_org
+// (an org's, or a person's repository) key, so never a car, a person or an
+// org.
+func checkAppHead(head *did.Operation) error {
+	if _, ok := head.Services[app.ServiceID]; ok {
+		return checkAppDID(head)
+	}
+	switch {
+	case head.IsTombstone():
+		return errors.New("a deactivated DID cannot take an app profile")
+	case head.IsControlled() || head.Type != did.OpTypeCreate:
+		return errors.New("a controlled DID cannot carry an app profile")
+	}
+	for _, fragment := range []string{walletKeyID, OrgKeyID} {
+		if _, ok := head.VerificationMethods[fragment]; ok {
+			return fmt.Errorf("a DID with #%s is a person's or an org's and cannot take an app profile; an app is its own DID", fragment)
+		}
+	}
+	if len(head.Services) > 0 {
+		return errors.New("only a DID with no services can take its first app profile")
+	}
+	return nil
+}
+
+// checkAppDID is the SDK's app-DID policy (assertAppDid) on op: a
+// plc_operation with no control commitment, a rotation key, a verification
+// method, and a valid app profile with its dimo_app service. Other keys and
+// services may sit beside the profile. The directory checks the keys decode.
+func checkAppDID(op *did.Operation) error {
+	switch {
+	case op.Type != did.OpTypeCreate:
+		return errors.New("an app DID operation must be a plc_operation")
+	case op.IsControlled():
+		return errors.New("a controlled DID cannot carry an app profile")
+	case len(op.RotationKeys) == 0:
+		return errors.New("an app DID needs a rotation key")
+	case len(op.VerificationMethods) == 0:
+		return errors.New("an app DID needs at least one verification method")
+	}
+	if err := checkProfile(op.Services, false); err != nil {
+		return err
+	}
+	if _, ok := op.Services[app.ServiceID]; !ok {
+		return fmt.Errorf("an app DID must carry the %s service", app.ServiceID)
+	}
+	return nil
+}
+
 // buildAppSet is a plc update of current (at prevCID) that replaces the
 // profile and keeps every other service, the verification methods, the
-// rotation keys and the aliases. A nil name keeps the current name; no
-// redirects keeps the current ones.
-func buildAppSet(current *did.Operation, prevCID string, name *string, redirects []string) (*did.UnsignedOperation, error) {
-	if current.IsControlled() {
-		return nil, errors.New("a controlled DID cannot carry an app profile")
+// rotation keys and the aliases. current must be able to take a profile
+// (checkAppHead). A nil name keeps the current name. redirects replace every
+// redirect URI; none keeps the current ones, unless clearRedirects removes
+// them all.
+func buildAppSet(current *did.Operation, prevCID string, name *string, redirects []string, clearRedirects bool) (*did.UnsignedOperation, error) {
+	if err := checkAppHead(current); err != nil {
+		return nil, err
+	}
+	if clearRedirects && len(redirects) > 0 {
+		return nil, errors.New("--clear-redirects and --redirect cannot be given together")
 	}
 	services := make(map[string]did.Service, len(current.Services)+len(redirects))
 	var currentRedirects []string
@@ -85,33 +145,40 @@ func buildAppSet(current *did.Operation, prevCID string, name *string, redirects
 	if newName == "" {
 		return nil, errors.New("--name is required: this DID has no app profile yet")
 	}
-	if len(redirects) == 0 {
+	if len(redirects) == 0 && !clearRedirects {
 		redirects = currentRedirects
 	}
 	for id, s := range appServices(newName, redirects) {
 		services[id] = s
 	}
-	if err := checkProfile(services, false); err != nil {
-		return nil, err
-	}
-	return &did.UnsignedOperation{
+	next := &did.Operation{
 		Type:                did.OpTypeCreate,
 		RotationKeys:        current.RotationKeys,
 		VerificationMethods: current.VerificationMethods,
 		AlsoKnownAs:         current.AlsoKnownAs,
 		Services:            services,
-		ControlCommitment:   current.ControlCommitment,
 		Prev:                &prevCID,
+	}
+	if err := checkAppDID(next); err != nil {
+		return nil, err
+	}
+	return &did.UnsignedOperation{
+		Type:                next.Type,
+		RotationKeys:        next.RotationKeys,
+		VerificationMethods: next.VerificationMethods,
+		AlsoKnownAs:         next.AlsoKnownAs,
+		Services:            next.Services,
+		Prev:                next.Prev,
 	}, nil
 }
 
 // executeAppSet publishes the plc update buildAppSet makes for didStr.
-func executeAppSet(ctx context.Context, c *client.Client, tk *turnkeyFlags, didStr string, name *string, redirects []string, out io.Writer) error {
+func executeAppSet(ctx context.Context, c *client.Client, tk *turnkeyFlags, didStr string, name *string, redirects []string, clearRedirects bool, out io.Writer) error {
 	prevCID, current, err := getLatestCIDAndOp(ctx, c, didStr)
 	if err != nil {
 		return fmt.Errorf("getting latest state: %w", err)
 	}
-	unsigned, err := buildAppSet(current, prevCID, name, redirects)
+	unsigned, err := buildAppSet(current, prevCID, name, redirects, clearRedirects)
 	if err != nil {
 		return err
 	}
@@ -150,7 +217,7 @@ func (r *repeated) Set(v string) error { *r = append(*r, v); return nil }
 
 func runApp(args []string) {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: dimocli app create --name <name> --redirect <uri> [--redirect <uri>...]\n       dimocli app set <did> [--name <name>] [--redirect <uri>...]")
+		fmt.Fprintln(os.Stderr, "Usage: dimocli app create --name <name> --redirect <uri> [--redirect <uri>...]\n       dimocli app set <did> [--name <name>] [--redirect <uri>... | --clear-redirects]")
 		os.Exit(1)
 	}
 	switch args[0] {
@@ -191,7 +258,7 @@ func runAppCreate(args []string) {
 func runAppSet(args []string) {
 	// The DID comes first, as in the usage line; flags follow.
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		fmt.Fprintln(os.Stderr, "Error: dimocli app set <did> [--name <name>] [--redirect <uri>...]")
+		fmt.Fprintln(os.Stderr, "Error: dimocli app set <did> [--name <name>] [--redirect <uri>... | --clear-redirects]")
 		os.Exit(1)
 	}
 	didStr := args[0]
@@ -201,6 +268,7 @@ func runAppSet(args []string) {
 	fs.Func("name", "the app's name (kept when omitted)", func(v string) error { name = &v; return nil })
 	var redirects repeated
 	fs.Var(&redirects, "redirect", "a redirect URI; given at least once, the redirects become exactly these")
+	clearRedirects := fs.Bool("clear-redirects", false, "remove every redirect URI (not with --redirect)")
 	tk := bindTurnkeyFlags(fs)
 	fs.Parse(args[1:])
 	if err := tk.validate(); err != nil {
@@ -209,7 +277,7 @@ func runAppSet(args []string) {
 
 	c := client.New(*server)
 	c.SetVerbose(isVerbose())
-	if err := executeAppSet(context.Background(), c, tk, didStr, name, redirects, os.Stdout); err != nil {
+	if err := executeAppSet(context.Background(), c, tk, didStr, name, redirects, *clearRedirects, os.Stdout); err != nil {
 		fatal(err)
 	}
 }

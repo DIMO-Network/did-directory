@@ -105,7 +105,7 @@ func TestApp_CreateThenSet(t *testing.T) {
 	// set: new name, one redirect replaces both.
 	name := "Fleet Two"
 	out.Reset()
-	require.NoError(t, executeAppSet(ctx, c, &turnkeyFlags{}, d, &name, []string{"https://two.example/cb"}, &out))
+	require.NoError(t, executeAppSet(ctx, c, &turnkeyFlags{}, d, &name, []string{"https://two.example/cb"}, false, &out))
 	op = headOf(t, st, d)
 	assert.Equal(t, "Fleet Two", op.Services["dimo_app"].Endpoint)
 	assert.Equal(t, "https://two.example/cb", op.Services["dimo_redirect_1"].Endpoint)
@@ -115,21 +115,28 @@ func TestApp_CreateThenSet(t *testing.T) {
 	assert.Equal(t, []string{"at://fleet.example"}, op.AlsoKnownAs)
 
 	// set with only --redirect keeps the name; with only --name keeps the redirects.
-	require.NoError(t, executeAppSet(ctx, c, &turnkeyFlags{}, d, nil, []string{"https://three.example/cb"}, &out))
+	require.NoError(t, executeAppSet(ctx, c, &turnkeyFlags{}, d, nil, []string{"https://three.example/cb"}, false, &out))
 	op = headOf(t, st, d)
 	assert.Equal(t, "Fleet Two", op.Services["dimo_app"].Endpoint)
 	assert.Equal(t, "https://three.example/cb", op.Services["dimo_redirect_1"].Endpoint)
 	renamed := "Fleet Three"
-	require.NoError(t, executeAppSet(ctx, c, &turnkeyFlags{}, d, &renamed, nil, &out))
+	require.NoError(t, executeAppSet(ctx, c, &turnkeyFlags{}, d, &renamed, nil, false, &out))
 	op = headOf(t, st, d)
 	assert.Equal(t, "Fleet Three", op.Services["dimo_app"].Endpoint)
 	assert.Equal(t, "https://three.example/cb", op.Services["dimo_redirect_1"].Endpoint)
 
+	// --clear-redirects removes every redirect and keeps the name.
+	require.NoError(t, executeAppSet(ctx, c, &turnkeyFlags{}, d, nil, nil, true, &out))
+	op = headOf(t, st, d)
+	assert.Equal(t, "Fleet Three", op.Services["dimo_app"].Endpoint)
+	assert.NotContains(t, op.Services, "dimo_redirect_1")
+	assert.Contains(t, op.Services, "storage")
+
 	// A refused set submits nothing.
 	before := headCID(t, st, d)
 	bad := "Fleet‮"
-	assert.Error(t, executeAppSet(ctx, c, &turnkeyFlags{}, d, &bad, nil, &out))
-	assert.Error(t, executeAppSet(ctx, c, &turnkeyFlags{}, d, nil, []string{"http://example.com/cb"}, &out))
+	assert.Error(t, executeAppSet(ctx, c, &turnkeyFlags{}, d, &bad, nil, false, &out))
+	assert.Error(t, executeAppSet(ctx, c, &turnkeyFlags{}, d, nil, []string{"http://example.com/cb"}, false, &out))
 	assert.Equal(t, before, headCID(t, st, d))
 }
 
@@ -152,12 +159,111 @@ func TestApp_CreateRefusals(t *testing.T) {
 	assert.NoError(t, err, "a name with no redirects is a valid profile")
 }
 
-func TestApp_SetRefusesAControlledDID(t *testing.T) {
-	cm := "x"
-	_, err := buildAppSet(&did.Operation{ControlCommitment: &cm}, "bafy", ptrTo("Fleet"), nil)
+// app set takes the heads the SDK's buildAppUpdate takes: an app already, or
+// a plain DID (uncontrolled, no services, no #wallet or #dimo_org key), and
+// refuses every other.
+func TestApp_SetHeads(t *testing.T) {
+	const k1, k2 = "did:key:zDnaeAAAA", "did:key:zDnaeBBBB"
+	plain := func() *did.Operation {
+		return &did.Operation{
+			Type: did.OpTypeCreate, RotationKeys: []string{k1},
+			VerificationMethods: map[string]string{"signing": k1}, AlsoKnownAs: []string{}, Services: map[string]did.Service{},
+		}
+	}
+	anApp := func() *did.Operation {
+		op := plain()
+		op.VerificationMethods["wallet"] = k2
+		op.Services = map[string]did.Service{
+			"dimo_app": {Type: "DimoApp", Endpoint: "Fleet"},
+			"storage":  {Type: "DimoStorageNode", Endpoint: "https://node7.dimo.zone"},
+		}
+		return op
+	}
+
+	t.Run("a plain DID takes its first profile", func(t *testing.T) {
+		u, err := buildAppSet(plain(), "bafy", ptrTo("Fleet"), []string{"https://fleet.example/cb"}, false)
+		require.NoError(t, err)
+		assert.Equal(t, did.Service{Type: "DimoApp", Endpoint: "Fleet"}, u.Services["dimo_app"])
+		assert.Equal(t, "https://fleet.example/cb", u.Services["dimo_redirect_1"].Endpoint)
+		assert.Equal(t, "bafy", *u.Prev)
+	})
+	t.Run("an app keeps its other keys and services", func(t *testing.T) {
+		u, err := buildAppSet(anApp(), "bafy", ptrTo("Fleet Two"), nil, false)
+		require.NoError(t, err)
+		assert.Equal(t, "Fleet Two", u.Services["dimo_app"].Endpoint)
+		assert.Contains(t, u.Services, "storage")
+		assert.Contains(t, u.VerificationMethods, "wallet", "an app may hold other keys")
+	})
+
+	refused := map[string]func() *did.Operation{
+		"a car": func() *did.Operation {
+			op := plain()
+			op.VerificationMethods = map[string]string{}
+			op.ControlCommitment = ptrTo("commitment")
+			return op
+		},
+		"a deactivated DID": func() *did.Operation { return &did.Operation{Type: did.OpTypeTombstone} },
+		"a person (#wallet)": func() *did.Operation {
+			op := plain()
+			op.VerificationMethods["wallet"] = k2
+			return op
+		},
+		"an org (#dimo_org)": func() *did.Operation {
+			op := plain()
+			op.VerificationMethods["dimo_org"] = k2
+			return op
+		},
+		"a DID with a service": func() *did.Operation {
+			op := plain()
+			op.Services["dimo_org_host"] = did.Service{Type: "DimoOrgHost", Endpoint: "https://h.example"}
+			return op
+		},
+		"an app whose stored profile breaks the rules": func() *did.Operation {
+			op := anApp()
+			op.Services["dimo_redirect_1"] = did.Service{Type: "DimoRedirectUri", Endpoint: "http://example.com/cb"}
+			return op
+		},
+		"an app with no verification method": func() *did.Operation {
+			op := anApp()
+			op.VerificationMethods = map[string]string{}
+			return op
+		},
+	}
+	for label, head := range refused {
+		t.Run("refuses "+label, func(t *testing.T) {
+			_, err := buildAppSet(head(), "bafy", ptrTo("Fleet"), []string{"https://fleet.example/cb"}, false)
+			assert.Error(t, err)
+		})
+	}
+
+	t.Run("no profile and no --name", func(t *testing.T) {
+		_, err := buildAppSet(plain(), "bafy", nil, []string{"https://a.example"}, false)
+		assert.Error(t, err)
+	})
+}
+
+// --clear-redirects removes every redirect; with no --redirect and without
+// it, the redirects stay; both at once is refused.
+func TestApp_SetClearRedirects(t *testing.T) {
+	head := &did.Operation{
+		Type: did.OpTypeCreate, RotationKeys: []string{"did:key:zDnaeAAAA"},
+		VerificationMethods: map[string]string{"signing": "did:key:zDnaeAAAA"}, AlsoKnownAs: []string{},
+		Services: map[string]did.Service{
+			"dimo_app":        {Type: "DimoApp", Endpoint: "Fleet"},
+			"dimo_redirect_1": {Type: "DimoRedirectUri", Endpoint: "https://a.example/cb"},
+			"dimo_redirect_2": {Type: "DimoRedirectUri", Endpoint: "https://b.example/cb"},
+		},
+	}
+	u, err := buildAppSet(head, "bafy", nil, nil, false)
+	require.NoError(t, err)
+	assert.Equal(t, head.Services, u.Services, "no --redirect keeps them")
+
+	u, err = buildAppSet(head, "bafy", nil, nil, true)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]did.Service{"dimo_app": {Type: "DimoApp", Endpoint: "Fleet"}}, u.Services)
+
+	_, err = buildAppSet(head, "bafy", nil, []string{"https://c.example/cb"}, true)
 	assert.Error(t, err)
-	_, err = buildAppSet(&did.Operation{Services: map[string]did.Service{}}, "bafy", nil, []string{"https://a.example"})
-	assert.Error(t, err, "no profile and no --name")
 }
 
 func ptrTo[T any](v T) *T { return &v }
