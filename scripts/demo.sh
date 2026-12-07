@@ -413,8 +413,9 @@ save_token() {
     step "$desc"
     local token claims
     token=$("$DIMOCLI" exchange "${args[@]}" 2>"$CLI_ERR") || die "expected a token: $(cat "$CLI_ERR")"
-    claims=$("$DIMOCLI" exchange "${args[@]}" --claims 2>"$CLI_ERR") || die "expected a token: $(cat "$CLI_ERR")"
     verbose_log
+    # The era shown is the one in the token just saved: its payload, decoded here.
+    claims=$(echo "$token" | jq -R 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson') || die "could not read the token's claims"
     printf -v "$var" '%s' "$token"
     success "token saved, for era $(echo "$claims" | jq -r '[.grants[].era] | unique | join(", ")')"
     echo "$claims" | jq '{sub, grants: [.grants[] | {abilities, era, chain}]}' | show
@@ -707,14 +708,15 @@ echo ""
 step "FinancialCo's lien, over financed..."
 info "Revocable only by the lender and dropped on transfer. Only an attested"
 info "operator may issue such a record, and it waits for a second approval:"
-info "the org writes it, Carol approves. The lender could not approve its own."
+info "the org writes it, Carol approves. The lender cannot approve its own: the"
+info "host does not show it a pending write it holds no role over."
 REC=$(grant "$RENTAL_CO" "$FINANCIAL_CO" "{\"tag\":\"$FINANCED\"}" "location:precise,health:read" lien \
         '{"dimo:revocableBy":"to","dimo:afterTransfer":"drop"}')
 host PUT "/orgs/$RENTAL_CO/network.dimo.delegation/financialco" "$RENTAL_CO_TOKEN" "$REC"
 expect 202 "lien parked: $(echo "$BODY" | jq -r '.reasons | join(", ")')"
 PENDING=$(echo "$BODY" | jq -r .pending)
 host POST "/orgs/$RENTAL_CO/pending/$PENDING/approve" "$(signin "$FINANCIAL_CO" approve)"
-expect 403 "the lender may not approve it: $(echo "$BODY" | jq -r .error)"
+expect 404 "the lender may not approve it, and cannot even see it: $(echo "$BODY" | jq -r .error)"
 approve "$RENTAL_CO" "$PENDING" "$CAROL" "Carol approves the lien"
 FINANCIAL_CO_URI="at://$RENTAL_CO/network.dimo.delegation/financialco"
 

@@ -25,7 +25,7 @@ func runQuery(args []string) {
 	grant := fs.String("grant", "", "at:// URI of the delegation to exercise; omit to act as the vehicle's controller")
 	vehicle := fs.String("vehicle", "", "vehicle DID")
 	abilities := fs.String("abilities", "", "abilities to request (comma-separated)")
-	token := fs.String("token", "", "an access token saved from exchange; skips dauth and signs the DPoP proof with the caller's keystore key")
+	token := fs.String("token", "", "an access token saved from exchange; skips dauth and signs the DPoP proof with the key the caller's tokens are bound to")
 	client := fs.String("client", "", "app DID to attest as client_assertion (its key must be in the keystore)")
 	query := fs.String("query", "", "GraphQL query; $subject is bound to the vehicle DID")
 	variables := fs.String("variables", "", "extra GraphQL variables as a JSON object")
@@ -46,7 +46,7 @@ func runQuery(args []string) {
 
 	var access *accessToken
 	if *token != "" {
-		priv, err := LoadKey(*didFlag)
+		priv, err := callerDPoPKey(*didFlag)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
