@@ -250,3 +250,17 @@ func jwtClaims(token string) ([]byte, error) {
 	}
 	return json.MarshalIndent(claims, "", "  ")
 }
+
+// callerDPoPKey is the key a caller's access tokens are bound to: its
+// keystore key when that is P-256, else the P-256 key sign-in stored beside a
+// secp256k1 root.
+func callerDPoPKey(did string) (*ecdsa.PrivateKey, error) {
+	local, err := loadSigner(did)
+	if err != nil {
+		return nil, err
+	}
+	if local.key != nil {
+		return local.key, nil
+	}
+	return LoadDPoPKey(did)
+}
