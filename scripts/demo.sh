@@ -416,6 +416,10 @@ save_token() {
     verbose_log
     # The era shown is the one in the token just saved: its payload, decoded here.
     claims=$(echo "$token" | jq -R 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson') || die "could not read the token's claims"
+    # dq refuses a grant with no era as token_stale too (REQUIRE_GRANT_ERA), so
+    # a later query_stale proves the era check only if every grant carries one.
+    echo "$claims" | jq -e '(.grants | length > 0) and ([.grants[].era] | all(type == "number"))' >/dev/null \
+        || die "expected a numeric era on every grant: $(echo "$claims" | jq -c '[.grants[] | {abilities, era}]')"
     printf -v "$var" '%s' "$token"
     success "token saved, for era $(echo "$claims" | jq -r '[.grants[].era] | unique | join(", ")')"
     echo "$claims" | jq '{sub, grants: [.grants[] | {abilities, era, chain}]}' | show
