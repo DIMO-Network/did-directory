@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DIMO-Network/did-directory/pkg/control"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -150,4 +151,58 @@ func TestSoftDeleteHistoryUnchanged(t *testing.T) {
 
 	_, err = e.Coverage(ctx, bdu, car, at)
 	assert.ErrorIs(t, err, ErrNotCovered)
+}
+
+// A revocation window the deleted era carries still voids a root committed
+// inside it, although that era is then refused anyway (ruling 7): the window
+// check runs over every era the root's author controlled before the deleted
+// era is dropped. Here the window reaches Avis's root only through the
+// deleted era: Hertz's revoke_since raised it in era 1 and re-committed
+// control to Avis, so era 2 carries it and Avis's era 0 does not. Dropping the
+// deleted era first would hand the forged root Avis's era 0.
+func TestHardDeleteRevocationWindowStillVoids(t *testing.T) {
+	r, e, u := avisFleet(t)
+	r.addEra(t, car, "did:dimo:hertz", tp(day(10)))
+	r.addEra(t, car, avis, tp(day(14)))
+	w := control.Revocation{From: day(12), To: day(14)}
+	r.states[car].Eras[1].Revocations = []control.Revocation{w}
+	r.states[car].Eras[2].Revocations = []control.Revocation{w}
+	r.deleteCar(car, day(20), true)
+
+	r.records[u].CommittedAt = day(13)
+	_, err := e.Coverage(ctx, u, car, day(21))
+	assert.ErrorIs(t, err, ErrNotCovered, "committed inside the window: void, not Avis's era 0")
+	assert.ErrorContains(t, err, "revocation window")
+
+	r.records[u].CommittedAt = day(2)
+	cov, err := e.Coverage(ctx, u, car, day(21))
+	require.NoError(t, err, "committed before the window")
+	assert.Equal(t, Span(tp(day(3)), tp(day(10))), cov.Historical["telemetry:read"], "era 0 only")
+}
+
+// revoke_since, then a hard delete: the owner's era before the rotation is
+// not the final era, so it survives, as any earlier era does. This is the
+// documented residual of the per-era rule: the registry cannot tell that the
+// same controller held both eras.
+func TestHardDeleteAfterRevokeSinceKeepsPreRotationEra(t *testing.T) {
+	r, e, u := avisFleet(t)
+	r.addEra(t, car, avis, tp(day(10)))
+	w := control.Revocation{From: day(8), To: day(10)}
+	r.states[car].Eras[0].Revocations = []control.Revocation{w}
+	r.states[car].Eras[1].Revocations = []control.Revocation{w}
+	r.deleteCar(car, day(20), true)
+	require.Equal(t, day(10), *r.states[car].HardDeletedFrom, "the rotation")
+
+	cov, err := e.Coverage(ctx, u, car, day(21))
+	require.NoError(t, err)
+	assert.Equal(t, Span(tp(day(3)), tp(day(10))), cov.Historical["telemetry:read"], "the pre-rotation era survives")
+	assert.Empty(t, cov.Live)
+
+	cov, err = e.AuthorizeController(ctx, avis, nil, car, []string{"telemetry:read"}, day(21))
+	require.NoError(t, err)
+	assert.Equal(t, Span(nil, tp(day(10))), cov.Historical["telemetry:read"], "the controller's too")
+
+	r.records[u].CommittedAt = day(9)
+	_, err = e.Coverage(ctx, u, car, day(21))
+	assert.ErrorIs(t, err, ErrNotCovered, "a root from inside the window stays void")
 }

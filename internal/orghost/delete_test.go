@@ -2,6 +2,7 @@ package orghost
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -182,4 +183,84 @@ func TestAuthorizeHardDeletedPendingNoEra(t *testing.T) {
 	era, hasEra := eraOf(t, body)
 	require.True(t, hasEra, body)
 	assert.Equal(t, uint64(1), era)
+}
+
+// An anyGrant search that meets the buyer's deleted grant first goes on to
+// the seller's grant, which still covers the seller's era: deleted is the
+// answer only when nothing covers.
+func TestAuthorizeAnyGrantHardDeletedMixed(t *testing.T) {
+	h := newHost(t, store.NewMemoryStore())
+	org := newOrgDID()
+	car := carOf(org)
+	h.fleet(org)
+	// The host lists a grantee's grants by issuing org, in DID order: this
+	// buyer's sorts first, so its deleted grant is tried before the seller's.
+	buyer := "did:dimo:a" + strings.TrimPrefix(org, "did:dimo:") + "-buyer"
+	require.Less(t, buyer, org)
+
+	sellers := h.putGrant(org, org, "valet", readGrant(org, valet, car, 1, noRedelegation))
+	eras := h.sellTo(car, buyer)
+	h.putGrant(buyer, buyer, "valet", readGrant(buyer, valet, car, 12, noRedelegation))
+	h.deleteCar(car, eras, day(20), true)
+
+	h.clock = day(21)
+	status, body := h.authorizeAny(valet, car, "telemetry:read")
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Equal(t, []any{sellers}, body["chain"])
+	w := window(t, body, "telemetry:read")
+	assert.True(t, w.Contains(day(5)))
+	assert.False(t, w.Contains(day(12)))
+}
+
+// The transparency views name a deleted grant's refusal by the same code
+// /authorize uses: the buyer's grant and everything below it read
+// "deleted", while the seller's grant still lists its coverage.
+func TestListingsReportDeleted(t *testing.T) {
+	h := newHost(t, store.NewMemoryStore())
+	org := newOrgDID()
+	car := carOf(org)
+	h.fleet(org)
+	sellers := h.putGrant(org, org, "insurer", readGrant(org, insurer, car, 1, noRedelegation))
+
+	buyer, partner := org+"-buyer", org+"-partner"
+	eras := h.sellTo(car, buyer)
+	h.publish(partner)
+	status, body := h.do(http.MethodPost, "/orgs/"+partner, partner, nil)
+	require.Equal(t, http.StatusCreated, status, body)
+	buyers := h.putGrant(buyer, buyer, "partner", readGrant(buyer, partner, car, 12,
+		delegation.Redelegate{Mode: delegation.RedelegateAttenuated, MaxDepth: 2}))
+	h.clock = day(13)
+	child := h.putGrant(partner, partner, "valet", readGrant(partner, valet, car, 13, noRedelegation, buyers))
+
+	refusals := func(list []any) map[string]any {
+		out := map[string]any{}
+		for _, d := range list {
+			d := d.(map[string]any)
+			out[d["uri"].(string)] = d["refused"]
+		}
+		return out
+	}
+	descendants := "/orgs/" + buyer + "/delegations/partner/descendants?vehicle=" + car
+	h.clock = day(14)
+	status, body = h.do(http.MethodGet, descendants, buyer, nil)
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Equal(t, map[string]any{child: nil}, refusals(body["descendants"].([]any)), "before the delete")
+
+	h.deleteCar(car, eras, day(20), true)
+	h.clock = day(21)
+	status, body = h.do(http.MethodGet, descendants, buyer, nil)
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Equal(t, map[string]any{child: CodeDeleted}, refusals(body["descendants"].([]any)))
+
+	status, body = h.do(http.MethodGet, "/orgs/"+buyer+"/vehicles/"+car+"/access", buyer, nil)
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Equal(t, map[string]any{buyers: CodeDeleted, child: CodeDeleted}, refusals(body["access"].([]any)))
+
+	status, body = h.do(http.MethodGet, "/orgs/"+org+"/vehicles/"+car+"/access", org, nil)
+	require.Equal(t, http.StatusOK, status, body)
+	access := body["access"].([]any)
+	assert.Equal(t, map[string]any{sellers: nil}, refusals(access))
+	w := window(t, access[0].(map[string]any)["coverage"].(map[string]any), "telemetry:read")
+	assert.True(t, w.Contains(day(5)))
+	assert.False(t, w.Contains(day(12)))
 }
