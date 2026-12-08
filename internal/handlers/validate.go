@@ -16,13 +16,15 @@ import (
 // HTTP. It has two entry points, and every caller picks one:
 //
 //   - CheckSubmission is what POST /:did runs before it appends a new
-//     operation: every rule, the app profile (package app) included.
+//     operation: every rule, the app profile (package app) and the car delete
+//     marker (control.DeleteServiceID) included.
 //   - CheckReplay is what a mirror runs on every operation it replicates from
 //     the central registry's export: every rule stored history is held to,
 //     which is all of them except the rules for new operations. An operation
 //     the registry accepted before such a rule existed must replay, or every
 //     new mirror would halt on it for good; readers check the app profile when
-//     they read it.
+//     they read it, and resolution reads a marker the rules refuse as a plain
+//     tombstone.
 type Validator struct {
 	store  store.Store
 	maxOps int
@@ -94,7 +96,7 @@ func (v *Validator) CheckSubmission(ctx context.Context, didStr string, op *did.
 // CheckReplay runs the checks stored history is held to on op, an operation
 // the central registry accepted at acceptedAt, which is the clock time-bound
 // fields are held to. It is CheckSubmission without the rules that apply only
-// to a new operation (did.ValidateAppProfile).
+// to a new operation (did.ValidateAppProfile, did.ValidateDeleteMarker).
 func (v *Validator) CheckReplay(ctx context.Context, didStr string, op *did.Operation, acceptedAt time.Time) (*Accepted, error) {
 	return v.check(ctx, didStr, op, acceptedAt, false)
 }
@@ -117,6 +119,9 @@ func (v *Validator) checkCreate(didStr string, op *did.Operation, submission boo
 	}
 	if submission {
 		if err := did.ValidateAppProfile(op); err != nil {
+			return nil, invalid("create", err)
+		}
+		if err := did.ValidateDeleteMarker(op, nil); err != nil {
 			return nil, invalid("create", err)
 		}
 	}
@@ -163,6 +168,14 @@ func (v *Validator) checkUpdate(ctx context.Context, didStr string, op *did.Oper
 
 	if head.Operation.IsTombstone() {
 		return nil, reject(fiber.StatusBadRequest, "invalid transition: DID has been deactivated")
+	}
+
+	// The delete marker is a car's alone, and whether this is a car is the
+	// head's to say: a tombstone carries no commitment of its own.
+	if submission {
+		if err := did.ValidateDeleteMarker(op, &head.Operation); err != nil {
+			return nil, invalid("update", err)
+		}
 	}
 
 	// The prev field must reference the CID of the current latest operation.

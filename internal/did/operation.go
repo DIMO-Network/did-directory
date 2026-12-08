@@ -246,6 +246,57 @@ func ValidateAppProfile(op *Operation) error {
 	return app.ValidateServices(services, op.IsControlled())
 }
 
+// ValidateDeleteMarker checks the delete marker (control.DeleteServiceID) on
+// op, whose predecessor is head (nil for a genesis). The marker is allowed only
+// on the tombstone of a DID with a control commitment (a car), alone, with
+// endpoint soft or hard; no other operation may use its id or its type.
+//
+// Like ValidateAppProfile it applies only when the directory accepts a new
+// operation, never to stored history a mirror replays. Resolution reads hard
+// only from a marker this accepts, so a replayed marker it would refuse is a
+// plain tombstone.
+func ValidateDeleteMarker(op, head *Operation) error {
+	marked := false
+	for id, s := range op.Services {
+		if id == control.DeleteServiceID || s.Type == control.DeleteServiceType {
+			marked = true
+			break
+		}
+	}
+	if !marked {
+		return nil
+	}
+	if !op.IsTombstone() {
+		return fmt.Errorf("service %q (type %q) marks a car's deletion: it is allowed only on a tombstone",
+			control.DeleteServiceID, control.DeleteServiceType)
+	}
+	if head == nil || !head.IsControlled() {
+		return fmt.Errorf("service %q is allowed only on the tombstone of a DID with a control commitment", control.DeleteServiceID)
+	}
+	if len(op.Services) != 1 {
+		return fmt.Errorf("a tombstone with service %q carries no other service", control.DeleteServiceID)
+	}
+	s, ok := op.Services[control.DeleteServiceID]
+	if !ok || s.Type != control.DeleteServiceType {
+		return fmt.Errorf("the delete marker is service %q of type %q", control.DeleteServiceID, control.DeleteServiceType)
+	}
+	if s.Endpoint != control.DeleteModeSoft && s.Endpoint != control.DeleteModeHard {
+		return fmt.Errorf("service %q endpoint must be %q or %q", control.DeleteServiceID, control.DeleteModeSoft, control.DeleteModeHard)
+	}
+	return nil
+}
+
+// hardDeleteMarker reports whether op carries the hard delete marker exactly as
+// ValidateDeleteMarker accepts it: the only service, its id, type and endpoint
+// equal byte for byte. Whether the DID is controlled is the caller's to check.
+func (o *Operation) hardDeleteMarker() bool {
+	if !o.IsTombstone() || len(o.Services) != 1 {
+		return false
+	}
+	s, ok := o.Services[control.DeleteServiceID]
+	return ok && s.Type == control.DeleteServiceType && s.Endpoint == control.DeleteModeHard
+}
+
 // ValidateUpdate checks that an update operation is well-formed on its own,
 // including, for every type that carries state, that its keys decode. Use
 // ValidateTransition to check it against the current state.
@@ -441,9 +492,22 @@ func ResolveControlState(didStr string, ops []Operation) *control.State {
 		case OpTypeTombstone:
 			// Deactivation is terminal: close the final era so nothing reads as
 			// live, and mark the state so State.Current reports no controller.
-			if cur := state.Current(); cur != nil && cur.End == nil {
-				if at, err := parseTimestamp(op.EffectiveAt, "effectiveAt"); err == nil {
-					cur.End = &at
+			if cur := state.Current(); cur != nil {
+				if cur.End == nil {
+					if at, err := parseTimestamp(op.EffectiveAt, "effectiveAt"); err == nil {
+						cur.End = &at
+					}
+				}
+				// A hard delete (control.DeleteModeHard) covers the era this
+				// tombstone closes and no other: the eras before it belong to
+				// earlier controllers, or to this one before a revoke_since, and
+				// the registry cannot tell which.
+				if op.hardDeleteMarker() {
+					state.HardDeleted = true
+					if cur.Start != nil {
+						from := *cur.Start
+						state.HardDeletedFrom = &from
+					}
 				}
 			}
 			state.Deactivated = true
