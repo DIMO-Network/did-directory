@@ -42,6 +42,7 @@ func TestCarDeleteVectorsPassValidation(t *testing.T) {
 	genesisState := ResolveControlState(cases["car-genesis-k1-custody"].DID, []Operation{*genesis})
 
 	transfer := vectorOp(cases["car-transfer"])
+	rotation := vectorOp(cases["car-revoke-since"])
 	steps := []struct {
 		name  string
 		head  *Operation
@@ -53,6 +54,8 @@ func TestCarDeleteVectorsPassValidation(t *testing.T) {
 		{"car-tombstone-hard", genesis, genesisState, control.DeleteModeHard},
 		{"car-transfer", genesis, genesisState, ""},
 		{"car-transfer-tombstone-hard", transfer, ResolveControlState("car", []Operation{*genesis, *transfer}), control.DeleteModeHard},
+		{"car-revoke-since", genesis, genesisState, ""},
+		{"car-revoke-since-tombstone-hard", rotation, ResolveControlState("car", []Operation{*genesis, *rotation}), control.DeleteModeHard},
 	}
 	for _, s := range steps {
 		t.Run(s.name, func(t *testing.T) {
@@ -95,6 +98,24 @@ func TestCarDeleteVectorsPassValidation(t *testing.T) {
 	}
 	_, err = dimocrypto.DecodeDIDKey(transfer.RotationKeys[0])
 	require.NoError(t, err)
+
+	// The revoke_since re-commits the same owner (genesis-wallet-only) to era
+	// 1, rotates custody to a new key, and records a compromise window that
+	// ends at its effectiveAt.
+	require.NotNil(t, rotation.ControlCommitment)
+	require.NoError(t, control.Verify(*rotation.ControlCommitment, control.Opening{
+		Controller: cases["genesis-wallet-only"].DID, Era: 1, Salt: VectorCarRevokeSinceSalt,
+	}))
+	assert.NotEqual(t, genesis.RotationKeys, rotation.RotationKeys)
+	assert.NotEqual(t, transfer.RotationKeys, rotation.RotationKeys)
+	require.NotNil(t, rotation.RevokeSince)
+	assert.Equal(t, "2026-09-01T00:00:00Z", *rotation.RevokeSince)
+	assert.Equal(t, "2026-09-02T00:00:00Z", *rotation.EffectiveAt)
+	salt, err = base64.RawURLEncoding.DecodeString(VectorCarRevokeSinceSalt)
+	require.NoError(t, err)
+	for i, b := range salt {
+		assert.Equal(t, byte(0x40+i), b)
+	}
 }
 
 func TestControlStateVectorsUpToDate(t *testing.T) {
@@ -108,9 +129,10 @@ func TestControlStateVectorsUpToDate(t *testing.T) {
 }
 
 // Each control-state case is the resolution of the did-ops.json cases it
-// names, and the three are the ones the SDK and dq need: soft and hard on a
-// car that never changed hands, and hard after a sale, where only the
-// buyer's era is deleted.
+// names, and the four are the ones the SDK and dq need: soft and hard on a
+// car that never changed hands, hard after a sale, where only the buyer's
+// era is deleted, and hard after the owner's own revoke_since, where only the
+// era since the rotation is.
 func TestControlStateVectorsResolve(t *testing.T) {
 	cases := vectorCases(t)
 	raw, err := os.ReadFile("../../testdata/vectors/control-state.json")
@@ -130,7 +152,7 @@ func TestControlStateVectorsResolve(t *testing.T) {
 		assert.Equal(t, ResolveControlState(c.DID, ops), &c.State, c.Name)
 		byName[c.Name] = c
 	}
-	require.Len(t, byName, 3)
+	require.Len(t, byName, 4)
 
 	soft := byName["genesis-soft"].State
 	assert.True(t, soft.Deactivated)
@@ -146,4 +168,15 @@ func TestControlStateVectorsResolve(t *testing.T) {
 	require.NotNil(t, sold.HardDeletedFrom)
 	assert.Equal(t, *sold.Eras[1].Start, *sold.HardDeletedFrom)
 	assert.Equal(t, *sold.Eras[0].End, *sold.HardDeletedFrom, "the seller's era ends where the deleted one starts")
+
+	rotated := byName["genesis-revokesince-hard"].State
+	assert.True(t, rotated.HardDeleted)
+	require.Len(t, rotated.Eras, 2)
+	require.NotNil(t, rotated.HardDeletedFrom)
+	rotatedAt := time.Date(2026, 9, 2, 0, 0, 0, 0, time.UTC)
+	assert.Equal(t, rotatedAt, *rotated.HardDeletedFrom, "the rotation, the revoke_since's effectiveAt")
+	assert.Equal(t, rotatedAt, *rotated.Eras[1].Start)
+	window := []control.Revocation{{From: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), To: rotatedAt}}
+	assert.Equal(t, window, rotated.Eras[0].Revocations)
+	assert.Equal(t, window, rotated.Eras[1].Revocations, "the window travels into the deleted era")
 }

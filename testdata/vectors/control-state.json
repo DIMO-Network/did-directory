@@ -70,6 +70,47 @@
         "hardDeleted": true,
         "hardDeletedFrom": "2026-06-01T00:00:00Z"
       }
+    },
+    {
+      "name": "genesis-revokesince-hard",
+      "did": "did:dimo:kywzyh2cydvybgcx3pevq3hm",
+      "ops": [
+        "car-genesis-k1-custody",
+        "car-revoke-since",
+        "car-revoke-since-tombstone-hard"
+      ],
+      "state": {
+        "did": "did:dimo:kywzyh2cydvybgcx3pevq3hm",
+        "eras": [
+          {
+            "number": 0,
+            "start": null,
+            "end": "2026-09-02T00:00:00Z",
+            "controlCommitment": "sha256:6zqyw2reGF7F3NOrc7CmHRgiONtDeo_ElvJlwHhwOD4",
+            "revocations": [
+              {
+                "from": "2026-09-01T00:00:00Z",
+                "to": "2026-09-02T00:00:00Z"
+              }
+            ]
+          },
+          {
+            "number": 1,
+            "start": "2026-09-02T00:00:00Z",
+            "end": "2026-12-08T12:00:00Z",
+            "controlCommitment": "sha256:QGuNipH5wJUhKyqzci5G4pGRHJPXvUbFR-IvMpfV_rU",
+            "revocations": [
+              {
+                "from": "2026-09-01T00:00:00Z",
+                "to": "2026-09-02T00:00:00Z"
+              }
+            ]
+          }
+        ],
+        "deactivated": true,
+        "hardDeleted": true,
+        "hardDeletedFrom": "2026-09-02T00:00:00Z"
+      }
     }
   ]
 }

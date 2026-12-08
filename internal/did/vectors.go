@@ -25,6 +25,7 @@ const (
 	vectorOrgKeyHex    = "5555555555555555555555555555555555555555555555555555555555555555" // P-256, #dimo_org
 	vectorCustodyHex   = "6666666666666666666666666666666666666666666666666666666666666666" // secp256k1, car custody key
 	vectorBuyerHex     = "7777777777777777777777777777777777777777777777777777777777777777" // secp256k1, the buyer's car custody key
+	vectorRotatedHex   = "8888888888888888888888888888888888888888888888888888888888888888" // secp256k1, the custody key after revoke_since
 )
 
 // VectorCarSalt is the fixed 32-byte salt (bytes 0x00..0x1f, base64url, no
@@ -36,10 +37,18 @@ const VectorCarSalt = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
 // genesis-wallet-r1-signing, the buyer.
 const VectorCarTransferSalt = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8"
 
-// The car vectors' effectiveAt values: the sale, and the deletions.
+// VectorCarRevokeSinceSalt is the fixed 32-byte salt (bytes 0x40..0x5f) of
+// the era 1 commitment in car-revoke-since, which re-commits the car's owner,
+// genesis-wallet-only.
+const VectorCarRevokeSinceSalt = "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8"
+
+// The car vectors' timestamps: the sale; the compromise window the owner's
+// revoke_since records and the rotation that ends it; and the deletions.
 const (
-	vectorCarSoldAt    = "2026-06-01T00:00:00Z"
-	vectorCarDeletedAt = "2026-12-08T12:00:00Z"
+	vectorCarSoldAt      = "2026-06-01T00:00:00Z"
+	vectorCarRevokeSince = "2026-09-01T00:00:00Z"
+	vectorCarRotatedAt   = "2026-09-02T00:00:00Z"
+	vectorCarDeletedAt   = "2026-12-08T12:00:00Z"
 )
 
 // Vector is one golden DID operation with every encoding of it.
@@ -121,6 +130,12 @@ func GenerateVectors() (VectorFile, error) {
 	}
 	buyerCustody := secp256k1.PrivKeyFromBytes(buyerBytes)
 	buyerCustodyDID := dimocrypto.FromSecp256k1(buyerCustody.PubKey()).DIDKey()
+	rotatedBytes, err := hex.DecodeString(vectorRotatedHex)
+	if err != nil {
+		return VectorFile{}, fmt.Errorf("rotated custody key: %w", err)
+	}
+	rotatedCustody := secp256k1.PrivKeyFromBytes(rotatedBytes)
+	rotatedCustodyDID := dimocrypto.FromSecp256k1(rotatedCustody.PubKey()).DIDKey()
 
 	// EIP-55 checksummed: the person-DID policy (spec §5) requires checksummed aliases.
 	alias := []string{"did:ethr:137:0xAB12cd34Ef56aB12Cd34Ef56ab12Cd34Ef56aB12"}
@@ -308,6 +323,31 @@ func GenerateVectors() (VectorFile, error) {
 	}{
 		{"car-transfer-tombstone-hard", carTombstone("car-transfer", marker(control.DeleteModeHard))},
 	}
+	// The owner's revoke_since after a compromise of the genesis custody key,
+	// signed by that key: it records the window, re-commits the same owner to
+	// era 1 and rotates custody to a new key.
+	revokeSteps := []struct {
+		name string
+		op   func() *Operation
+	}{
+		{"car-revoke-since", func() *Operation {
+			commitment, err := control.Commit(control.Opening{Controller: dids["genesis-wallet-only"], Era: 1, Salt: VectorCarRevokeSinceSalt})
+			if err != nil {
+				carErr = fmt.Errorf("car revoke_since commitment: %w", err)
+			}
+			since, at := vectorCarRevokeSince, vectorCarRotatedAt
+			return &Operation{Type: OpTypeRevokeSince, RotationKeys: []string{rotatedCustodyDID},
+				VerificationMethods: map[string]string{}, AlsoKnownAs: []string{}, Services: noServices(),
+				ControlCommitment: &commitment, EffectiveAt: &at, RevokeSince: &since, Prev: prev("car-genesis-k1-custody")}
+		}},
+	}
+	// The owner's hard delete after the rotation, signed by the new key.
+	rotatedSteps := []struct {
+		name string
+		op   func() *Operation
+	}{
+		{"car-revoke-since-tombstone-hard", carTombstone("car-revoke-since", marker(control.DeleteModeHard))},
+	}
 	run := func(list []struct {
 		name string
 		op   func() *Operation
@@ -341,6 +381,12 @@ func GenerateVectors() (VectorFile, error) {
 	if err := run(buyerSteps, buyerCustody, buyerCustodyDID, vectorBuyerHex); err != nil {
 		return VectorFile{}, err
 	}
+	if err := run(revokeSteps, custody, custodyDID, vectorCustodyHex); err != nil {
+		return VectorFile{}, err
+	}
+	if err := run(rotatedSteps, rotatedCustody, rotatedCustodyDID, vectorRotatedHex); err != nil {
+		return VectorFile{}, err
+	}
 	if carErr != nil {
 		return VectorFile{}, carErr
 	}
@@ -364,8 +410,10 @@ type ControlStateVectorFile struct {
 }
 
 // GenerateControlStateVectors resolves the car logs of the did-ops.json
-// vectors: soft and hard deletes of a car that never changed hands, and a
-// hard delete by the buyer after a sale, where hardDeletedFrom is the sale.
+// vectors: soft and hard deletes of a car that never changed hands; a hard
+// delete by the buyer after a sale, where hardDeletedFrom is the sale; and a
+// hard delete by the owner after their own revoke_since, where
+// hardDeletedFrom is the rotation and the era before it survives.
 func GenerateControlStateVectors() (ControlStateVectorFile, error) {
 	ops, err := GenerateVectors()
 	if err != nil {
@@ -387,6 +435,7 @@ func GenerateControlStateVectors() (ControlStateVectorFile, error) {
 		{"genesis-soft", []string{"car-genesis-k1-custody", "car-tombstone-soft"}},
 		{"genesis-hard", []string{"car-genesis-k1-custody", "car-tombstone-hard"}},
 		{"genesis-transfer-hard", []string{"car-genesis-k1-custody", "car-transfer", "car-transfer-tombstone-hard"}},
+		{"genesis-revokesince-hard", []string{"car-genesis-k1-custody", "car-revoke-since", "car-revoke-since-tombstone-hard"}},
 	} {
 		log := make([]Operation, 0, len(c.ops))
 		for _, name := range c.ops {
