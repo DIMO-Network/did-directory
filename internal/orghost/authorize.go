@@ -40,8 +40,9 @@ type AuthorizeRequest struct {
 // The issuer binds each grant to Era, and the data service refuses a grant
 // whose era is no longer in force, so a token minted before a sale stops
 // reading the car once it changes hands (spec 2026-12-02 decision 46). Era is
-// absent when no era is in force, as once a tombstone takes effect. It is a pointer
-// because the genesis era is number 0, which must not read as absent.
+// absent when no era is in force, as once a tombstone takes effect, and on a
+// hard-deleted vehicle while its final era is still in force (eraAt). It is a
+// pointer because the genesis era is number 0, which must not read as absent.
 type AuthorizeResponse struct {
 	*delegation.Coverage
 	At  time.Time `json:"at"`
@@ -76,9 +77,20 @@ func (w *controlWitness) ControlState(ctx context.Context, vehicle string) (*con
 // after the directory accepts it, and until then the seller still holds the
 // car. A tombstone likewise closes the final era only at its effectiveAt, and
 // until then the evaluator answers from that era, so the answer must name it.
+//
+// A hard delete is the exception: the evaluator refuses the final era from the
+// moment the directory accepts the tombstone, so anything it still answers is
+// an earlier era's history. Naming the final era there would bind a seller's
+// grant to the era the data service refuses outright, until the tombstone took
+// effect. The tombstone is terminal, so the binding protects nothing: the
+// answer carries no era, and the data service clips an era-less grant at
+// hardDeletedFrom.
 func eraAt(st *control.State, at time.Time) *uint64 {
 	e := st.EraAt(at)
 	if e == nil {
+		return nil
+	}
+	if deleted := st.HardDeletedEra(); deleted != nil && e.Number == deleted.Number {
 		return nil
 	}
 	n := e.Number

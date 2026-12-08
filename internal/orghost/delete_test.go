@@ -3,6 +3,7 @@ package orghost
 import (
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/DIMO-Network/did-directory/internal/orghost/store"
 	"github.com/DIMO-Network/did-directory/pkg/control"
@@ -10,6 +11,70 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// putGrant commits rec under owner's repository as as, and returns its URI.
+func (h *host) putGrant(as, owner, rkey string, rec delegation.Record) string {
+	h.t.Helper()
+	status, body := h.do(http.MethodPut, "/orgs/"+owner+"/"+delegation.CollectionDelegation+"/"+rkey, as, rec)
+	require.Equal(h.t, http.StatusCreated, status, body)
+	return "at://" + owner + "/" + delegation.CollectionDelegation + "/" + rkey
+}
+
+// readGrant is a grant of telemetry:read over car from from to to, valid from
+// day valid, with the redelegation given.
+func readGrant(from, to, car string, valid int, redelegate delegation.Redelegate, basis ...string) delegation.Record {
+	covers := delegation.Covers{Vehicle: car}
+	if len(basis) > 0 {
+		covers = delegation.Covers{Inherit: true}
+	}
+	return delegation.Record{
+		Type: delegation.TypeDelegation, From: from, To: to, Basis: basis,
+		Covers: covers, Abilities: []string{"telemetry:read"},
+		Validity:   delegation.Window{From: tp(day(valid))},
+		Redelegate: redelegate, CreatedAt: day(valid),
+	}
+}
+
+var noRedelegation = delegation.Redelegate{Mode: delegation.RedelegateNone}
+
+// sellTo sells car to buyer on day 12, as a dimo_transfer would: era 0 ends,
+// era 1 is the buyer's, and the buyer registers on the host and commits its
+// opening. It returns the eras after the sale.
+func (h *host) sellTo(car, buyer string) []control.Era {
+	h.t.Helper()
+	h.clock = day(12)
+	h.publish(buyer)
+	status, body := h.do(http.MethodPost, "/orgs/"+buyer, buyer, nil)
+	require.Equal(h.t, http.StatusCreated, status, body)
+	salt, err := control.NewSalt()
+	require.NoError(h.t, err)
+	opening := control.Opening{Controller: buyer, Era: 1, Salt: salt}
+	commitment, err := control.Commit(opening)
+	require.NoError(h.t, err)
+	h.directory.mu.Lock()
+	sold := *h.directory.states[car]
+	h.directory.mu.Unlock()
+	eras := append([]control.Era(nil), sold.Eras...)
+	eras[0].End = tp(day(12))
+	eras = append(eras, control.Era{Number: 1, Start: tp(day(12)), Commitment: commitment})
+	h.directory.set(car, &control.State{DID: car, Eras: eras})
+	status, body = h.do(http.MethodPut, "/orgs/"+buyer+"/"+delegation.CollectionVehicleControl+"/"+car, buyer, opening)
+	require.Equal(h.t, http.StatusCreated, status, body)
+	return eras
+}
+
+// deleteCar is the directory's state after the buyer's tombstone with
+// effectiveAt at: the final era closes there, and a hard delete marks it.
+func (h *host) deleteCar(car string, eras []control.Era, at time.Time, hard bool) {
+	h.t.Helper()
+	st := &control.State{DID: car, Eras: append([]control.Era(nil), eras...), Deactivated: true}
+	st.Eras[len(st.Eras)-1].End = &at
+	if hard {
+		st.HardDeleted = true
+		st.HardDeletedFrom = st.Eras[len(st.Eras)-1].Start
+	}
+	h.directory.set(car, st)
+}
 
 // /authorize answers a hard-deleted car's final era with 403 "deleted", for
 // the buyer who deleted it, the buyer's grantee and an anyGrant search alike.
@@ -21,54 +86,18 @@ func TestAuthorizeHardDeleted(t *testing.T) {
 	car := carOf(org)
 	h.fleet(org)
 
-	put := func(as, owner, rkey string, rec delegation.Record) string {
-		t.Helper()
-		status, body := h.do(http.MethodPut, "/orgs/"+owner+"/"+delegation.CollectionDelegation+"/"+rkey, as, rec)
-		require.Equal(t, http.StatusCreated, status, body)
-		return "at://" + owner + "/" + delegation.CollectionDelegation + "/" + rkey
-	}
-	sellers := put(org, org, "insurer", delegation.Record{
-		Type: delegation.TypeDelegation, From: org, To: insurer,
-		Covers: delegation.Covers{Vehicle: car}, Abilities: []string{"telemetry:read"},
-		Validity:   delegation.Window{From: tp(day(1))},
-		Redelegate: delegation.Redelegate{Mode: delegation.RedelegateNone}, CreatedAt: day(1),
-	})
+	sellers := h.putGrant(org, org, "insurer", readGrant(org, insurer, car, 1, noRedelegation))
 
-	// Sold to the buyer on day 12; the buyer commits its opening and grants
-	// the valet.
+	// Sold to the buyer on day 12; the buyer grants the valet.
 	buyer := org + "-buyer"
-	h.clock = day(12)
-	h.publish(buyer)
-	status, body := h.do(http.MethodPost, "/orgs/"+buyer, buyer, nil)
-	require.Equal(t, http.StatusCreated, status, body)
-	salt, err := control.NewSalt()
-	require.NoError(t, err)
-	opening := control.Opening{Controller: buyer, Era: 1, Salt: salt}
-	commitment, err := control.Commit(opening)
-	require.NoError(t, err)
-	h.directory.mu.Lock()
-	sold := *h.directory.states[car]
-	h.directory.mu.Unlock()
-	eras := append([]control.Era(nil), sold.Eras...)
-	eras[0].End = tp(day(12))
-	eras = append(eras, control.Era{Number: 1, Start: tp(day(12)), Commitment: commitment})
-	h.directory.set(car, &control.State{DID: car, Eras: eras})
-	status, body = h.do(http.MethodPut, "/orgs/"+buyer+"/"+delegation.CollectionVehicleControl+"/"+car, buyer, opening)
-	require.Equal(t, http.StatusCreated, status, body)
-	buyers := put(buyer, buyer, "valet", delegation.Record{
-		Type: delegation.TypeDelegation, From: buyer, To: valet,
-		Covers: delegation.Covers{Vehicle: car}, Abilities: []string{"telemetry:read"},
-		Validity:   delegation.Window{From: tp(day(12))},
-		Redelegate: delegation.Redelegate{Mode: delegation.RedelegateNone}, CreatedAt: day(12),
-	})
+	eras := h.sellTo(car, buyer)
+	buyers := h.putGrant(buyer, buyer, "valet", readGrant(buyer, valet, car, 12, noRedelegation))
 
-	status, body = h.authorize(day(14), buyers, valet, car, "telemetry:read")
+	status, body := h.authorize(day(14), buyers, valet, car, "telemetry:read")
 	require.Equal(t, http.StatusOK, status, "before the delete: %v", body)
 
 	// The buyer hard-deletes the car on day 20.
-	deleted := &control.State{DID: car, Eras: append([]control.Era(nil), eras...), Deactivated: true, HardDeleted: true, HardDeletedFrom: tp(day(12))}
-	deleted.Eras[1].End = tp(day(20))
-	h.directory.set(car, deleted)
+	h.deleteCar(car, eras, day(20), true)
 
 	for label, ask := range map[string]func() (int, map[string]any){
 		"the buyer as controller": func() (int, map[string]any) { return h.authorize(day(21), "", buyer, car, "telemetry:read") },
@@ -106,4 +135,51 @@ func TestAuthorizeHardDeleted(t *testing.T) {
 	status, body = h.authorize(day(21), "", renter, car, "telemetry:read")
 	assert.Equal(t, http.StatusForbidden, status, body)
 	assert.Equal(t, CodeNotCovered, body["code"])
+}
+
+// A hard delete whose effectiveAt is still ahead (up to did.MaxClockSkew): the
+// buyer's era is in force by the clock, but the evaluator already refuses it,
+// so the seller's grant covers only the seller's era. The answer must not be
+// bound to the buyer's era, or the data service, which refuses any token
+// bound to a hard-deleted final era, would refuse the seller's history until
+// the tombstone took effect. A tombstone is terminal, so the binding protects
+// nothing there; the era-less answer is clipped at hardDeletedFrom instead. A
+// soft delete still names its final era until it takes effect.
+func TestAuthorizeHardDeletedPendingNoEra(t *testing.T) {
+	h := newHost(t, store.NewMemoryStore())
+	org := newOrgDID()
+	car := carOf(org)
+	h.fleet(org)
+	sellers := h.putGrant(org, org, "insurer", readGrant(org, insurer, car, 1, noRedelegation))
+	buyer := org + "-buyer"
+	eras := h.sellTo(car, buyer)
+	buyers := h.putGrant(buyer, buyer, "valet", readGrant(buyer, valet, car, 12, noRedelegation))
+
+	// Hard, taking effect three minutes after day 20.
+	h.deleteCar(car, eras, day(20).Add(3*time.Minute), true)
+	status, body := h.authorize(day(20), sellers, insurer, car, "telemetry:read")
+	require.Equal(t, http.StatusOK, status, body)
+	w := window(t, body, "telemetry:read")
+	assert.True(t, w.Contains(day(5)))
+	assert.False(t, w.Contains(day(12)), "nothing of the buyer's era")
+	_, hasEra := eraOf(t, body)
+	assert.False(t, hasEra, "the seller's answer is not bound to the deleted era: %v", body)
+
+	status, body = h.authorize(day(20), "", org, car, "telemetry:read")
+	require.Equal(t, http.StatusOK, status, body)
+	_, hasEra = eraOf(t, body)
+	assert.False(t, hasEra, "nor is the former controller's: %v", body)
+
+	status, body = h.authorize(day(20), buyers, valet, car, "telemetry:read")
+	assert.Equal(t, http.StatusForbidden, status, body)
+	assert.Equal(t, CodeDeleted, body["code"], "the buyer's era is refused before it closes")
+
+	// Soft, pending the same way a day later: unchanged, the final era is
+	// named until the tombstone takes effect.
+	h.deleteCar(car, eras, day(21).Add(3*time.Minute), false)
+	status, body = h.authorize(day(21), sellers, insurer, car, "telemetry:read")
+	require.Equal(t, http.StatusOK, status, body)
+	era, hasEra := eraOf(t, body)
+	require.True(t, hasEra, body)
+	assert.Equal(t, uint64(1), era)
 }
