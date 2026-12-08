@@ -100,6 +100,8 @@ const (
 	CodeLienNotAllowed   = "lien_not_allowed"
 	CodeSelfDealing      = "self_dealing"
 	CodeExceedsRole      = "exceeds_role"
+	// CodeDeleted is a hard-deleted vehicle's final era (delegation.ErrDeleted).
+	CodeDeleted = "deleted"
 	// CodeDenied is any other evaluation refusal: an invalid record in the
 	// chain, an author who lacked authority, a cycle.
 	CodeDenied = "denied"
@@ -120,6 +122,7 @@ var refusalCodes = []struct {
 	{delegation.ErrLienNotAllowed, CodeLienNotAllowed},
 	{delegation.ErrSelfDealing, CodeSelfDealing},
 	{delegation.ErrExceedsRole, CodeExceedsRole},
+	{delegation.ErrDeleted, CodeDeleted},
 }
 
 // authorize runs the evaluator for the issuer (plan §1 decision A). The caller
@@ -202,21 +205,25 @@ func (s *Server) actingFor(ctx context.Context, caller string) ([]string, error)
 // says which one did.
 //
 // When none does, the refusal is the one that says the most about the vehicle
-// rather than about any one grant: somebody holding it exclusively, and
-// otherwise not_covered. A caller with many grants would learn nothing from
-// hearing that one of them, picked by order, was revoked.
+// rather than about any one grant: somebody holding it exclusively, then its
+// hard delete (deleted, which reaches the caller only through a root in the
+// deleted era), and otherwise not_covered. A caller with many grants would
+// learn nothing from hearing that one of them, picked by order, was revoked.
 func (s *Server) authorizeAny(ctx context.Context, ev *delegation.Evaluator, req AuthorizeRequest, at time.Time) (*delegation.Coverage, error) {
 	orgs, err := s.actingFor(ctx, req.Caller)
 	if err != nil {
 		return nil, err
 	}
-	var hold error
+	var hold, deleted error
 	cov, err := ev.AuthorizeController(ctx, req.Caller, orgs, req.Vehicle, req.Abilities, at)
 	switch {
 	case err == nil:
 		return cov, nil
 	case errors.Is(err, delegation.ErrExclusiveHold):
 		hold = err
+	case errors.Is(err, delegation.ErrDeleted):
+		// A grant from an earlier era's controller may still cover.
+		deleted = err
 	case !errors.Is(err, delegation.ErrNotCovered):
 		return nil, err
 	}
@@ -234,11 +241,16 @@ func (s *Server) authorizeAny(ctx context.Context, ev *delegation.Evaluator, req
 				return nil, err
 			case errors.Is(err, delegation.ErrExclusiveHold) && hold == nil:
 				hold = err
+			case errors.Is(err, delegation.ErrDeleted) && deleted == nil:
+				deleted = err
 			}
 		}
 	}
 	if hold != nil {
 		return nil, hold
+	}
+	if deleted != nil {
+		return nil, deleted
 	}
 	return nil, delegation.ErrNotCovered
 }
