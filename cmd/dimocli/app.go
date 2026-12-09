@@ -74,16 +74,32 @@ func hasAppService(services map[string]did.Service) bool {
 
 // checkAppHead refuses a head that cannot take an app profile, as the SDK's
 // buildAppUpdate does, without validating the profile it carries: an app
-// published before the rules, or under a looser rule, must be repairable. The
-// head is a live plc_operation with no control commitment, no #wallet (a
-// person's) or #dimo_org (an org's, or a person's repository) key, and either
-// at least one app service (an app, of any validity) or no services at all (a
-// plain DID). Never a car, a person or an org.
+// published before the rules, or under a looser rule, must be repairable.
+//   - A head with any app service (dimo_app or dimo_redirect_N, of any
+//     validity) is an app: only the structural checks of the app-DID policy
+//     apply (plc_operation, not controlled, a rotation key, a verification
+//     method). It may carry #wallet or #dimo_org, as assertAppDid allows.
+//   - Otherwise it must be a plain DID: a live plc_operation with no control
+//     commitment, no services at all, and no #wallet (a person's) or
+//     #dimo_org (an org's) key, so never a car, a person or an org.
 func checkAppHead(head *did.Operation) error {
-	switch {
-	case head.IsTombstone():
+	if head.IsTombstone() {
 		return errors.New("a deactivated DID cannot take an app profile")
-	case head.IsControlled() || head.Type != did.OpTypeCreate:
+	}
+	if hasAppService(head.Services) {
+		switch {
+		case head.Type != did.OpTypeCreate:
+			return errors.New("an app DID operation must be a plc_operation")
+		case head.IsControlled():
+			return errors.New("a controlled DID cannot carry an app profile")
+		case len(head.RotationKeys) == 0:
+			return errors.New("an app DID needs a rotation key")
+		case len(head.VerificationMethods) == 0:
+			return errors.New("an app DID needs at least one verification method")
+		}
+		return nil
+	}
+	if head.IsControlled() || head.Type != did.OpTypeCreate {
 		return errors.New("a controlled DID cannot carry an app profile")
 	}
 	for _, fragment := range []string{walletKeyID, OrgKeyID} {
@@ -91,7 +107,7 @@ func checkAppHead(head *did.Operation) error {
 			return fmt.Errorf("a DID with #%s is a person's or an org's and cannot take an app profile; an app is its own DID", fragment)
 		}
 	}
-	if len(head.Services) > 0 && !hasAppService(head.Services) {
+	if len(head.Services) > 0 {
 		return errors.New("only a DID with no services can take its first app profile")
 	}
 	return nil

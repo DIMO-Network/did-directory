@@ -90,7 +90,7 @@ func TestApp_CreateThenSet(t *testing.T) {
 	// An unrelated service and key an app already has stay through set.
 	extra, err := signOpWith(ctx, signer, &did.UnsignedOperation{
 		Type: did.OpTypeCreate, RotationKeys: op.RotationKeys,
-		VerificationMethods: map[string]string{"signing": signer.DIDKey(), "backup": signer.DIDKey()},
+		VerificationMethods: map[string]string{"signing": signer.DIDKey(), "wallet": signer.DIDKey()},
 		AlsoKnownAs:         []string{"at://fleet.example"},
 		Services: map[string]did.Service{
 			"dimo_app": op.Services["dimo_app"], "dimo_redirect_1": op.Services["dimo_redirect_1"],
@@ -112,7 +112,7 @@ func TestApp_CreateThenSet(t *testing.T) {
 	assert.Equal(t, "https://two.example/cb", op.Services["dimo_redirect_1"].Endpoint)
 	assert.NotContains(t, op.Services, "dimo_redirect_2", "the redirects are replaced, not merged")
 	assert.Equal(t, did.Service{Type: "DimoStorageNode", Endpoint: "https://node7.dimo.zone"}, op.Services["storage"])
-	assert.Contains(t, op.VerificationMethods, "backup")
+	assert.Contains(t, op.VerificationMethods, "wallet")
 	assert.Equal(t, []string{"at://fleet.example"}, op.AlsoKnownAs)
 
 	// set with only --redirect keeps the name; with only --name keeps the redirects.
@@ -173,7 +173,7 @@ func TestApp_SetHeads(t *testing.T) {
 	}
 	anApp := func() *did.Operation {
 		op := plain()
-		op.VerificationMethods["backup"] = k2
+		op.VerificationMethods["wallet"] = k2
 		op.Services = map[string]did.Service{
 			"dimo_app": {Type: "DimoApp", Endpoint: "Fleet"},
 			"storage":  {Type: "DimoStorageNode", Endpoint: "https://node7.dimo.zone"},
@@ -193,7 +193,7 @@ func TestApp_SetHeads(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "Fleet Two", u.Services["dimo_app"].Endpoint)
 		assert.Contains(t, u.Services, "storage")
-		assert.Contains(t, u.VerificationMethods, "backup", "an app may hold other keys")
+		assert.Contains(t, u.VerificationMethods, "wallet", "an app may hold other keys")
 	})
 
 	refused := map[string]func() *did.Operation{
@@ -217,16 +217,6 @@ func TestApp_SetHeads(t *testing.T) {
 		"a DID with a service": func() *did.Operation {
 			op := plain()
 			op.Services["dimo_org_host"] = did.Service{Type: "DimoOrgHost", Endpoint: "https://h.example"}
-			return op
-		},
-		"an app with #wallet": func() *did.Operation {
-			op := anApp()
-			op.VerificationMethods["wallet"] = k2
-			return op
-		},
-		"an app with #dimo_org": func() *did.Operation {
-			op := anApp()
-			op.VerificationMethods["dimo_org"] = k2
 			return op
 		},
 		"a controlled head with an app profile": func() *did.Operation {
@@ -347,6 +337,15 @@ func TestApp_SetRepairsBrokenProfile(t *testing.T) {
 		op.ControlCommitment = ptrTo("commitment")
 		_, err := buildAppSet(op, "bafy", ptrTo("Fleet"), []string{"https://fleet.example/cb"}, false)
 		assert.Error(t, err)
+	})
+	t.Run("an app with #wallet and #dimo_org is repaired", func(t *testing.T) {
+		op := brokenApp(badName, badURI)
+		op.VerificationMethods["wallet"] = "did:key:zDnaeBBBB"
+		op.VerificationMethods["dimo_org"] = "did:key:zDnaeCCCC"
+		u, err := buildAppSet(op, "bafy", ptrTo("Fleet"), []string{"https://fleet.example/cb"}, false)
+		require.NoError(t, err)
+		assert.Contains(t, u.VerificationMethods, "wallet")
+		assert.Contains(t, u.VerificationMethods, "dimo_org")
 	})
 	t.Run("a head with redirects but no dimo_app is an app", func(t *testing.T) {
 		op := brokenApp("", badURI)
