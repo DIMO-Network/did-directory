@@ -1,6 +1,7 @@
 package orghost
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -111,10 +112,21 @@ func TestAuthorizeHardDeleted(t *testing.T) {
 			h.clock = day(21)
 			return h.authorizeAny(buyer, car, "telemetry:read")
 		},
+		"a proof of the buyer's grant": func() (int, map[string]any) {
+			h.clock = day(21)
+			status, _, body := h.proof(buyers, car, valet)
+			return status, body
+		},
 	} {
 		status, body := ask()
 		assert.Equal(t, http.StatusForbidden, status, "%s: %v", label, body)
 		assert.Equal(t, CodeDeleted, body["code"], "%s: %v", label, body)
+		// dauth passes the refusal on to whoever asked: it says the car was
+		// deleted, never who deleted it.
+		assert.Equal(t, delegation.ErrDeleted.Error(), body["error"], label)
+		raw, err := json.Marshal(body)
+		require.NoError(t, err)
+		assert.NotContains(t, string(raw), buyer, "%s: the deleting controller's DID", label)
 	}
 
 	// The seller's era is its own.

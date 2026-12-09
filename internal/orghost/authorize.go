@@ -318,6 +318,11 @@ func codeOf(err error) string {
 // refuse maps an evaluation error to a response: 404 for a record that is not
 // here, 500 when the host could not read what it needed, and otherwise 403
 // with a code the issuer can act on.
+//
+// A hard delete is answered with ErrDeleted's own text and nothing more. The
+// evaluator's error names the controller who deleted the vehicle, often a
+// person, and the issuer passes a refusal on to whoever asked; that detail is
+// the host's log line, never the refused party's to read.
 func (s *Server) refuse(c *fiber.Ctx, uri string, err error) error {
 	switch {
 	case store.IsNotFound(err):
@@ -327,11 +332,16 @@ func (s *Server) refuse(c *fiber.Ctx, uri string, err error) error {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "internal error"})
 	}
 	body := fiber.Map{"error": err.Error(), "code": codeOf(err)}
+	log := s.log.Info().Str("uri", uri).Str("path", c.Path())
+	if errors.Is(err, delegation.ErrDeleted) {
+		body["error"] = delegation.ErrDeleted.Error()
+		log = log.Str("detail", err.Error())
+	}
 	var hold *delegation.ExclusiveHoldError
 	if errors.As(err, &hold) {
 		body["suspended"] = hold.Suspended
 	}
-	s.log.Info().Str("uri", uri).Str("path", c.Path()).Str("code", body["code"].(string)).Msg("evaluation refused")
+	log.Str("code", body["code"].(string)).Msg("evaluation refused")
 	return c.Status(fiber.StatusForbidden).JSON(body)
 }
 
