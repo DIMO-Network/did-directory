@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -89,7 +90,7 @@ func TestApp_CreateThenSet(t *testing.T) {
 	// An unrelated service and key an app already has stay through set.
 	extra, err := signOpWith(ctx, signer, &did.UnsignedOperation{
 		Type: did.OpTypeCreate, RotationKeys: op.RotationKeys,
-		VerificationMethods: map[string]string{"signing": signer.DIDKey(), "wallet": signer.DIDKey()},
+		VerificationMethods: map[string]string{"signing": signer.DIDKey(), "backup": signer.DIDKey()},
 		AlsoKnownAs:         []string{"at://fleet.example"},
 		Services: map[string]did.Service{
 			"dimo_app": op.Services["dimo_app"], "dimo_redirect_1": op.Services["dimo_redirect_1"],
@@ -111,7 +112,7 @@ func TestApp_CreateThenSet(t *testing.T) {
 	assert.Equal(t, "https://two.example/cb", op.Services["dimo_redirect_1"].Endpoint)
 	assert.NotContains(t, op.Services, "dimo_redirect_2", "the redirects are replaced, not merged")
 	assert.Equal(t, did.Service{Type: "DimoStorageNode", Endpoint: "https://node7.dimo.zone"}, op.Services["storage"])
-	assert.Contains(t, op.VerificationMethods, "wallet")
+	assert.Contains(t, op.VerificationMethods, "backup")
 	assert.Equal(t, []string{"at://fleet.example"}, op.AlsoKnownAs)
 
 	// set with only --redirect keeps the name; with only --name keeps the redirects.
@@ -172,7 +173,7 @@ func TestApp_SetHeads(t *testing.T) {
 	}
 	anApp := func() *did.Operation {
 		op := plain()
-		op.VerificationMethods["wallet"] = k2
+		op.VerificationMethods["backup"] = k2
 		op.Services = map[string]did.Service{
 			"dimo_app": {Type: "DimoApp", Endpoint: "Fleet"},
 			"storage":  {Type: "DimoStorageNode", Endpoint: "https://node7.dimo.zone"},
@@ -192,7 +193,7 @@ func TestApp_SetHeads(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "Fleet Two", u.Services["dimo_app"].Endpoint)
 		assert.Contains(t, u.Services, "storage")
-		assert.Contains(t, u.VerificationMethods, "wallet", "an app may hold other keys")
+		assert.Contains(t, u.VerificationMethods, "backup", "an app may hold other keys")
 	})
 
 	refused := map[string]func() *did.Operation{
@@ -218,9 +219,19 @@ func TestApp_SetHeads(t *testing.T) {
 			op.Services["dimo_org_host"] = did.Service{Type: "DimoOrgHost", Endpoint: "https://h.example"}
 			return op
 		},
-		"an app whose stored profile breaks the rules": func() *did.Operation {
+		"an app with #wallet": func() *did.Operation {
 			op := anApp()
-			op.Services["dimo_redirect_1"] = did.Service{Type: "DimoRedirectUri", Endpoint: "http://example.com/cb"}
+			op.VerificationMethods["wallet"] = k2
+			return op
+		},
+		"an app with #dimo_org": func() *did.Operation {
+			op := anApp()
+			op.VerificationMethods["dimo_org"] = k2
+			return op
+		},
+		"a controlled head with an app profile": func() *did.Operation {
+			op := anApp()
+			op.ControlCommitment = ptrTo("commitment")
 			return op
 		},
 		"an app with no verification method": func() *did.Operation {
@@ -273,4 +284,93 @@ func headCID(t *testing.T, st store.Store, d string) string {
 	rec, err := st.GetLatest(context.Background(), d)
 	require.NoError(t, err)
 	return rec.CID
+}
+
+// brokenApp is an app published before the rules, or under the old redirect
+// rule: its stored profile fails today's checks.
+func brokenApp(name, redirect string) *did.Operation {
+	op := &did.Operation{
+		Type: did.OpTypeCreate, RotationKeys: []string{"did:key:zDnaeAAAA"},
+		VerificationMethods: map[string]string{"signing": "did:key:zDnaeAAAA"}, AlsoKnownAs: []string{"at://old"},
+		Services: map[string]did.Service{
+			"dimo_app": {Type: "DimoApp", Endpoint: name},
+			"storage":  {Type: "DimoStorageNode", Endpoint: "https://node7.dimo.zone"},
+		},
+	}
+	if redirect != "" {
+		op.Services["dimo_redirect_1"] = did.Service{Type: "DimoRedirectUri", Endpoint: redirect}
+	}
+	return op
+}
+
+func TestApp_SetRepairsBrokenProfile(t *testing.T) {
+	const badName = "Fleet\u200b" // a zero-width space
+	const badURI = "https://exa<mple.com/"
+
+	t.Run("a bad name is replaced by --name", func(t *testing.T) {
+		u, err := buildAppSet(brokenApp(badName, "https://fleet.example/cb"), "bafy", ptrTo("Fleet"), nil, false)
+		require.NoError(t, err)
+		assert.Equal(t, "Fleet", u.Services["dimo_app"].Endpoint)
+		assert.Equal(t, "https://fleet.example/cb", u.Services["dimo_redirect_1"].Endpoint, "a valid redirect is kept")
+		assert.Contains(t, u.Services, "storage")
+		assert.Equal(t, []string{"at://old"}, u.AlsoKnownAs)
+	})
+	t.Run("a bad redirect is replaced by --redirect", func(t *testing.T) {
+		u, err := buildAppSet(brokenApp("Fleet", badURI), "bafy", nil, []string{"https://fleet.example/cb"}, false)
+		require.NoError(t, err)
+		assert.Equal(t, "Fleet", u.Services["dimo_app"].Endpoint, "a valid name is kept")
+		assert.Equal(t, "https://fleet.example/cb", u.Services["dimo_redirect_1"].Endpoint)
+	})
+	t.Run("a bad redirect is dropped by --clear-redirects", func(t *testing.T) {
+		u, err := buildAppSet(brokenApp("Fleet", badURI), "bafy", nil, nil, true)
+		require.NoError(t, err)
+		assert.NotContains(t, u.Services, "dimo_redirect_1")
+	})
+	t.Run("omitting --name on a bad name is refused", func(t *testing.T) {
+		_, err := buildAppSet(brokenApp(badName, ""), "bafy", nil, nil, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "the current name breaks the rules; pass --name")
+	})
+	t.Run("keeping a bad redirect is refused", func(t *testing.T) {
+		_, err := buildAppSet(brokenApp("Fleet", badURI), "bafy", nil, nil, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "a current redirect URI breaks the rules; pass --redirect or --clear-redirects")
+		_, err = buildAppSet(brokenApp("Fleet", badURI), "bafy", ptrTo("Fleet Two"), nil, false)
+		require.Error(t, err, "a new name does not fix a bad redirect")
+	})
+	t.Run("a bad new value is still refused", func(t *testing.T) {
+		_, err := buildAppSet(brokenApp(badName, badURI), "bafy", ptrTo("Fleet"), []string{"https://fleet.example:99999/"}, false)
+		assert.Error(t, err)
+	})
+	t.Run("a controlled head is still refused", func(t *testing.T) {
+		op := brokenApp(badName, badURI)
+		op.ControlCommitment = ptrTo("commitment")
+		_, err := buildAppSet(op, "bafy", ptrTo("Fleet"), []string{"https://fleet.example/cb"}, false)
+		assert.Error(t, err)
+	})
+	t.Run("a head with redirects but no dimo_app is an app", func(t *testing.T) {
+		op := brokenApp("", badURI)
+		delete(op.Services, "dimo_app")
+		u, err := buildAppSet(op, "bafy", ptrTo("Fleet"), []string{"https://fleet.example/cb"}, false)
+		require.NoError(t, err)
+		assert.Equal(t, "Fleet", u.Services["dimo_app"].Endpoint)
+	})
+}
+
+// The flag errors say which flag is wrong.
+func TestApp_SetMessages(t *testing.T) {
+	head := brokenApp("Fleet", "")
+	eleven := make([]string, 11)
+	for i := range eleven {
+		eleven[i] = fmt.Sprintf("https://fleet.example/%d", i)
+	}
+	_, err := buildAppSet(head, "bafy", nil, eleven, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "at most 10 --redirect")
+	_, err = buildAppCreate("Fleet", eleven)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "at most 10 --redirect")
+	_, err = buildAppSet(head, "bafy", ptrTo(""), nil, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--name must not be empty")
 }
