@@ -138,8 +138,10 @@ func ValidateAppName(name string) error {
 //	    [::1]; lower case.
 //	  - host is a lower-case DNS name (labels of [a-z0-9-], 1 to 63 characters,
 //	    not starting or ending with '-', 1 to 253 characters in all, no empty
-//	    label, no trailing dot, last label not all digits), or an IPv4 address
-//	    (four decimal octets 0 to 255, no leading zeros), or exactly [::1].
+//	    label, no trailing dot, last label neither all digits nor 0x followed
+//	    by zero or more hex digits, since a browser reads such a host as
+//	    IPv4), or an IPv4 address (four decimal octets 0 to 255, no leading
+//	    zeros), or exactly [::1].
 //	  - port is 1 to 5 digits, no leading zero, 1 to 65535.
 //	  - path is empty, or '/' then characters from A-Z a-z 0-9 - . _ ~ ! $ & ' (
 //	    ) * + , ; = : @ / or %HH.

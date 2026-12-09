@@ -93,7 +93,7 @@ func keptRedirects(services map[string]did.Service) ([]string, error) {
 		kept = append(kept, s.Endpoint)
 	}
 	for id, s := range services {
-		if id != app.ServiceID && !app.IsRedirectServiceID(id) && (redirectishID.MatchString(id) || s.Type == app.RedirectServiceType) {
+		if !app.IsRedirectServiceID(id) && (redirectishID.MatchString(id) || s.Type == app.RedirectServiceType) {
 			return nil, errBroken
 		}
 	}
@@ -180,10 +180,15 @@ func checkAppDID(op *did.Operation) error {
 // profile and keeps every other service, the verification methods, the
 // rotation keys and the aliases. current must be able to take a profile
 // (checkAppHead); its own profile is not validated, so an app that breaks
-// today's rules can be repaired. A nil name keeps the current name, only if
-// it is valid. redirects replace every redirect URI; none keeps the current
-// ones, only if every one is valid, unless clearRedirects removes them all.
-// Only the new profile is validated.
+// today's rules can be repaired. Replacing the profile removes every app-ish
+// service (the id dimo_app, an id dimo_redirect_<digits>, or the type DimoApp
+// or DimoRedirectUri) and keeps every other service. A nil name keeps the
+// current name, only if it is valid and typed DimoApp. redirects replace
+// every redirect URI; none keeps the current ones, renumbered from 1 in
+// numeric order, only if every one is valid, correctly typed, under an id
+// dimo_redirect_1 to _10 and not repeated (a DimoRedirectUri-typed service
+// under any other id makes keeping refuse), unless clearRedirects removes
+// them all. Only the new profile is validated.
 func buildAppSet(current *did.Operation, prevCID string, name *string, redirects []string, clearRedirects bool) (*did.UnsignedOperation, error) {
 	if err := checkAppHead(current); err != nil {
 		return nil, err

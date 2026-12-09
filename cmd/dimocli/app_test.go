@@ -438,6 +438,15 @@ func TestApp_SetRepairRows(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "pass --redirect or --clear-redirects")
 	})
+	t.Run("a dimo_app typed as a redirect makes keeping redirects refuse", func(t *testing.T) {
+		op := head(map[string]did.Service{"dimo_app": svc("DimoRedirectUri", "Fleet")})
+		_, err := buildAppSet(op, "bafy", ptrTo("Fleet Two"), nil, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pass --redirect or --clear-redirects")
+		u, err := buildAppSet(op, "bafy", ptrTo("Fleet Two"), nil, true)
+		require.NoError(t, err, "clearing the redirects repairs it")
+		assert.Equal(t, svc("DimoApp", "Fleet Two"), u.Services["dimo_app"])
+	})
 	t.Run("kept duplicate redirects say what to pass", func(t *testing.T) {
 		op := head(map[string]did.Service{
 			"dimo_redirect_1": svc("DimoRedirectUri", "https://a.example/cb"),
