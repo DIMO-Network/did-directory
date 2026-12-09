@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -60,6 +61,44 @@ func buildAppCreate(name string, redirects []string) (createOptions, error) {
 // walletKeyID is the verification method a person's DID carries; an org's
 // carries OrgKeyID. Neither may take an app profile: an app is its own DID.
 const walletKeyID = "wallet"
+
+var redirectishID = regexp.MustCompile(`^dimo_redirect_[0-9]+$`)
+
+// isAppish reports whether a service is part of an app profile, or looks like
+// it: the id dimo_app, an id dimo_redirect_<digits>, or an app service type.
+func isAppish(id string, s did.Service) bool {
+	return id == app.ServiceID || redirectishID.MatchString(id) ||
+		s.Type == app.ServiceType || s.Type == app.RedirectServiceType
+}
+
+// keptRedirects is the current redirect URIs, renumbered from 1 in their
+// numeric order, when every one can stay: each is under an id dimo_redirect_1
+// to _10 with the right type, valid, and none repeats.
+func keptRedirects(services map[string]did.Service) ([]string, error) {
+	errBroken := errors.New("a current redirect URI breaks the rules; pass --redirect or --clear-redirects")
+	var kept []string
+	seen := map[string]struct{}{}
+	for n := 1; n <= app.MaxRedirectURIs; n++ {
+		s, ok := services[app.RedirectServiceID(n)]
+		if !ok {
+			continue
+		}
+		if s.Type != app.RedirectServiceType || app.ValidateRedirectURI(s.Endpoint) != nil {
+			return nil, errBroken
+		}
+		if _, dup := seen[s.Endpoint]; dup {
+			return nil, errors.New("current redirect URIs repeat; pass --redirect or --clear-redirects")
+		}
+		seen[s.Endpoint] = struct{}{}
+		kept = append(kept, s.Endpoint)
+	}
+	for id, s := range services {
+		if id != app.ServiceID && !app.IsRedirectServiceID(id) && (redirectishID.MatchString(id) || s.Type == app.RedirectServiceType) {
+			return nil, errBroken
+		}
+	}
+	return kept, nil
+}
 
 // hasAppService reports whether services carry an app service, of any
 // validity: dimo_app or one of dimo_redirect_1 to _10.
@@ -157,17 +196,13 @@ func buildAppSet(current *did.Operation, prevCID string, name *string, redirects
 	case name != nil && *name == "":
 		return nil, errors.New("--name must not be empty")
 	}
+	// Every app-ish service goes: the id dimo_app, any id dimo_redirect_<digits>
+	// (out-of-range ones too), or the type DimoApp or DimoRedirectUri. The new
+	// profile is written in their place; every other service stays.
 	services := make(map[string]did.Service, len(current.Services)+len(redirects))
-	var currentRedirects []string
 	for id, s := range current.Services {
-		if id == app.ServiceID || app.IsRedirectServiceID(id) {
-			continue
-		}
-		services[id] = s
-	}
-	for n := 1; n <= app.MaxRedirectURIs; n++ {
-		if s, ok := current.Services[app.RedirectServiceID(n)]; ok {
-			currentRedirects = append(currentRedirects, s.Endpoint)
+		if !isAppish(id, s) {
+			services[id] = s
 		}
 	}
 	var newName string
@@ -180,18 +215,17 @@ func buildAppSet(current *did.Operation, prevCID string, name *string, redirects
 			return nil, errors.New("--name is required: this app has redirect URIs but no #" + app.ServiceID + " name")
 		case !ok:
 			return nil, errors.New("--name is required: this DID has no app profile yet")
-		case app.ValidateAppName(cur.Endpoint) != nil:
+		case cur.Type != app.ServiceType || app.ValidateAppName(cur.Endpoint) != nil:
 			return nil, errors.New("the current name breaks the rules; pass --name")
 		}
 		newName = cur.Endpoint
 	}
 	if len(redirects) == 0 && !clearRedirects {
-		for _, uri := range currentRedirects {
-			if app.ValidateRedirectURI(uri) != nil {
-				return nil, errors.New("a current redirect URI breaks the rules; pass --redirect or --clear-redirects")
-			}
+		kept, err := keptRedirects(current.Services)
+		if err != nil {
+			return nil, err
 		}
-		redirects = currentRedirects
+		redirects = kept
 	}
 	for id, s := range appServices(newName, redirects) {
 		services[id] = s

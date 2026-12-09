@@ -126,7 +126,10 @@ func ValidateAppName(name string) error {
 // ValidateRedirectURI returns nil for a valid redirect URI. The grammar is
 // strict, not "whatever url.Parse accepts", because the login compares the
 // string exactly and a browser then navigates to it, so a registered URI must
-// be one a browser accepts unchanged:
+// be one a browser accepts, and one whose scheme and host it never rewrites. (A
+// browser may still drop a default port, resolve dot segments, add '/' to an
+// empty path, or percent-encode ' in the query; the login compares the raw
+// string the app sends with the published one, so none of that matters.)
 //
 //		<scheme>://<host>[:<port>][<path>][?<query>]
 //
@@ -142,7 +145,9 @@ func ValidateAppName(name string) error {
 //	    ) * + , ; = : @ / or %HH.
 //	  - query is '?' then the path characters plus '?', or %HH.
 //
-// A non-ASCII host or path is written in its escaped form. The SDK's
+// An xn-- label is not checked for valid Punycode: a browser refuses an
+// invalid one, so such a URI can be registered but never used, which fails
+// closed. A non-ASCII host or path is written in its escaped form. The SDK's
 // validateRedirectUri applies the same rule; testdata/redirect_uris.json is
 // the vector file both run.
 func ValidateRedirectURI(uri string) error {
@@ -227,6 +232,9 @@ func validateRedirectHost(host string) error {
 			}
 		}
 	}
+	if isHexNumber(last) {
+		return errors.New("redirect URI host's last label must not be 0x followed by hex digits: a browser reads it as an IPv4 address")
+	}
 	if !allDigits(last) {
 		return nil
 	}
@@ -243,6 +251,20 @@ func validateRedirectHost(host string) error {
 		}
 	}
 	return nil
+}
+
+// isHexNumber reports whether a lower-case label is 0x followed by zero or
+// more hex digits, which a browser's "ends in a number" check takes for IPv4.
+func isHexNumber(l string) bool {
+	if !strings.HasPrefix(l, "0x") {
+		return false
+	}
+	for i := 2; i < len(l); i++ {
+		if c := l[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func allDigits(s string) bool {

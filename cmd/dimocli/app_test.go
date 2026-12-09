@@ -373,3 +373,78 @@ func TestApp_SetMessages(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "--name must not be empty")
 }
+
+// Repair semantics, the same as the SDK's buildAppUpdate.
+func TestApp_SetRepairRows(t *testing.T) {
+	svc := func(typ, ep string) did.Service { return did.Service{Type: typ, Endpoint: ep} }
+	head := func(services map[string]did.Service) *did.Operation {
+		op := brokenApp("Fleet", "")
+		for id, s := range services {
+			op.Services[id] = s
+		}
+		return op
+	}
+
+	t.Run("a kept name under the wrong type is refused", func(t *testing.T) {
+		op := head(map[string]did.Service{"dimo_app": svc("Wrong", "Fleet")})
+		_, err := buildAppSet(op, "bafy", nil, nil, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pass --name")
+		u, err := buildAppSet(op, "bafy", ptrTo("Fleet"), nil, false)
+		require.NoError(t, err)
+		assert.Equal(t, "DimoApp", u.Services["dimo_app"].Type)
+	})
+	t.Run("kept redirects under the wrong type are refused", func(t *testing.T) {
+		op := head(map[string]did.Service{"dimo_redirect_1": svc("Wrong", "https://a.example/cb")})
+		_, err := buildAppSet(op, "bafy", nil, nil, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pass --redirect or --clear-redirects")
+		u, err := buildAppSet(op, "bafy", nil, []string{"https://a.example/cb"}, false)
+		require.NoError(t, err)
+		assert.Equal(t, "DimoRedirectUri", u.Services["dimo_redirect_1"].Type)
+	})
+	t.Run("kept redirects with gaps are renumbered in numeric order", func(t *testing.T) {
+		op := head(map[string]did.Service{
+			"dimo_redirect_10": svc("DimoRedirectUri", "https://c.example/cb"),
+			"dimo_redirect_3":  svc("DimoRedirectUri", "https://b.example/cb"),
+			"dimo_redirect_1":  svc("DimoRedirectUri", "https://a.example/cb"),
+		})
+		u, err := buildAppSet(op, "bafy", nil, nil, false)
+		require.NoError(t, err)
+		assert.Equal(t, "https://a.example/cb", u.Services["dimo_redirect_1"].Endpoint)
+		assert.Equal(t, "https://b.example/cb", u.Services["dimo_redirect_2"].Endpoint)
+		assert.Equal(t, "https://c.example/cb", u.Services["dimo_redirect_3"].Endpoint)
+		assert.NotContains(t, u.Services, "dimo_redirect_10")
+	})
+	t.Run("every app-ish service is removed when the profile is replaced", func(t *testing.T) {
+		op := head(map[string]did.Service{
+			"dimo_redirect_11": svc("DimoRedirectUri", "https://a.example/cb"),
+			"dimo_redirect_0":  svc("DimoRedirectUri", "https://a.example/cb"),
+			"dimo_redirect_01": svc("DimoRedirectUri", "https://a.example/cb"),
+			"callback":         svc("DimoRedirectUri", "https://a.example/cb"),
+			"namer":            svc("DimoApp", "Other"),
+			"dimo_redirect_2":  svc("Wrong", "https://a.example/cb"),
+		})
+		u, err := buildAppSet(op, "bafy", ptrTo("Fleet"), nil, true)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]did.Service{
+			"dimo_app": svc("DimoApp", "Fleet"),
+			"storage":  svc("DimoStorageNode", "https://node7.dimo.zone"),
+		}, u.Services)
+	})
+	t.Run("an out-of-range redirect is not kept silently", func(t *testing.T) {
+		op := head(map[string]did.Service{"dimo_redirect_11": svc("DimoRedirectUri", "https://a.example/cb")})
+		_, err := buildAppSet(op, "bafy", nil, nil, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pass --redirect or --clear-redirects")
+	})
+	t.Run("kept duplicate redirects say what to pass", func(t *testing.T) {
+		op := head(map[string]did.Service{
+			"dimo_redirect_1": svc("DimoRedirectUri", "https://a.example/cb"),
+			"dimo_redirect_2": svc("DimoRedirectUri", "https://a.example/cb"),
+		})
+		_, err := buildAppSet(op, "bafy", nil, nil, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "current redirect URIs repeat; pass --redirect or --clear-redirects")
+	})
+}

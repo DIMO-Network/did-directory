@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -24,23 +23,13 @@ type redirectVectors struct {
 	} `json:"generated"`
 }
 
-// buildVector builds a generated case in Go. The build expressions are a
-// fixed set of the form  "lit" + ("x" * n + ".") * k + "x" * n + "lit".
-func buildVector(t *testing.T, name string) string {
-	t.Helper()
-	const w = "\"https://\" + (\"a\" * 63 + \".\") * 3 + \"a\" * "
-	switch {
-	case name == "\"https://fleet.example/\" + \"a\" * 491":
-		return "https://fleet.example/" + strings.Repeat("a", 491)
-	case name == "\"https://fleet.example/\" + \"a\" * 490":
-		return "https://fleet.example/" + strings.Repeat("a", 490)
-	case strings.HasPrefix(name, w) && strings.HasSuffix(name, " + \"/\""):
-		n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(name, w), " + \"/\""))
-		require.NoError(t, err)
-		return "https://" + strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("a", n) + "/"
-	}
-	t.Fatalf("unknown build expression %s", name)
-	return ""
+// generatedVectors builds the fixture's generated cases in Go, keyed by their
+// name. The fixture's build text is documentation; it is never evaluated.
+var generatedVectors = map[string]string{
+	"513 bytes":         "https://fleet.example/" + strings.Repeat("a", 491),
+	"512 bytes":         "https://fleet.example/" + strings.Repeat("a", 490),
+	"host of 254 chars": "https://" + strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("a", 62) + "/",
+	"host of 253 chars": "https://" + strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("a", 61) + "/",
 }
 
 func TestValidateRedirectURI_SharedVectors(t *testing.T) {
@@ -60,7 +49,9 @@ func TestValidateRedirectURI_SharedVectors(t *testing.T) {
 	}
 	for _, g := range v.Generated {
 		t.Run(g.Name, func(t *testing.T) {
-			err := ValidateRedirectURI(buildVector(t, g.Build))
+			uri, ok := generatedVectors[g.Name]
+			require.True(t, ok, "no Go builder for the generated case %q", g.Name)
+			err := ValidateRedirectURI(uri)
 			switch g.Expect {
 			case "accept":
 				assert.NoError(t, err)
