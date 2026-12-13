@@ -68,6 +68,14 @@ const (
 	// log row is large and a whole log is at most MAX_OPERATIONS_PER_DID times
 	// this.
 	MaxOperationBytes = 64 << 10
+	// MaxSubmittedOperationBytes is the cap on an operation's stored encoding
+	// when it is submitted to the registry (ValidateSubmissionSize). It is
+	// below MaxOperationBytes, which replay and the mirror keep, because
+	// MaxOperationBytes times MAX_OPERATIONS_PER_DID would let one DID's log
+	// reach 62.5 MiB, served anonymously by GET /:did/log/audit, and PQ keys
+	// that need the room are refused before M3 anyway. M3 raises this
+	// together with a per-DID log byte budget or a paginated audit log.
+	MaxSubmittedOperationBytes = 16 << 10
 )
 
 // ErrOperationTooLarge is wrapped by ValidateCreate's and ValidateUpdate's
@@ -235,6 +243,21 @@ func validateLimits(op *Operation) error {
 	}
 	if len(encoded) > MaxOperationBytes {
 		return fmt.Errorf("%w: %d bytes encoded, at most %d", ErrOperationTooLarge, len(encoded), MaxOperationBytes)
+	}
+	return nil
+}
+
+// ValidateSubmissionSize refuses an operation whose stored encoding exceeds
+// MaxSubmittedOperationBytes. It applies to registry submissions only; replay
+// of accepted history is held to MaxOperationBytes (in ValidateCreate and
+// ValidateUpdate).
+func ValidateSubmissionSize(op *Operation) error {
+	encoded, err := json.Marshal(op)
+	if err != nil {
+		return fmt.Errorf("encode operation: %w", err)
+	}
+	if len(encoded) > MaxSubmittedOperationBytes {
+		return fmt.Errorf("%w: %d bytes encoded, at most %d bytes (16 KiB) on submission", ErrOperationTooLarge, len(encoded), MaxSubmittedOperationBytes)
 	}
 	return nil
 }

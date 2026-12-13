@@ -133,7 +133,8 @@ func (k *PublicKey) Compressed() []byte {
 }
 
 // Multibase returns the base58btc multibase encoding of the multicodec prefix
-// and compressed point, which is the did:key identifier without its prefix.
+// and the key bytes (the compressed point for P-256 and secp256k1, the raw
+// public key for ML-DSA), which is the did:key identifier without its prefix.
 func (k *PublicKey) Multibase() string {
 	multikey := append(multicodecVarint(uint64(k.codec)), k.Compressed()...)
 	// Encode only fails for an unknown base, and this one is fixed.
@@ -235,7 +236,8 @@ func Decode(didKey string) (*PublicKey, error) {
 // carries it: the did:key identifier without its prefix.
 //
 // It accepts only the canonical form: base58btc (multibase prefix z), a
-// minimal multicodec varint, and the compressed point, so that the input is
+// minimal multicodec varint, and the key bytes (compressed point, or the raw
+// public key for ML-DSA), so that the input is
 // exactly what Multibase would produce for the key. Every other multibase
 // base, a padded varint, or anything else whose re-encoding differs from the
 // input is refused.

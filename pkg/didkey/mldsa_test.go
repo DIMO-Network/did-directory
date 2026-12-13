@@ -5,7 +5,9 @@ import (
 	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"flag"
 	"os"
 	"path/filepath"
@@ -156,6 +158,30 @@ func TestMLDSAGoldenVectors(t *testing.T) {
 	}
 }
 
+// The SHA-256 of each seed-00 (seed bytes 0..31) raw ML-DSA public key, pinned
+// so other implementations (the TypeScript SDK) have an anchor independent of
+// the did:key string and its multibase encoding.
+func TestMLDSAGoldenRawKeyHashes(t *testing.T) {
+	seed := make([]byte, 32)
+	for i := range seed {
+		seed[i] = byte(i)
+	}
+	cases := []struct {
+		name   string
+		params mldsa.Parameters
+		sha256 string
+	}{
+		{"ML-DSA-65", mldsa.MLDSA65(), "d666806e11cee19a7c989f7445f90dd419cf4d2d51db8c0fdb4c0f0a542238c9"},
+		{"ML-DSA-87", mldsa.MLDSA87(), "91dc389cfaa01470b7f66eee45a4ae9026d154817c754dfe22298b3fa241ffcd"},
+	}
+	for _, c := range cases {
+		priv, err := mldsa.NewPrivateKey(c.params, seed)
+		require.NoError(t, err)
+		sum := sha256.Sum256(priv.PublicKey().Bytes())
+		assert.Equal(t, c.sha256, hex.EncodeToString(sum[:]), c.name)
+	}
+}
+
 func TestMLDSANonCanonicalRejected(t *testing.T) {
 	priv := mustGen(t, mldsa.MLDSA65())
 	raw := priv.PublicKey().Bytes()
@@ -164,7 +190,8 @@ func TestMLDSANonCanonicalRejected(t *testing.T) {
 	enc, err := multibase.Encode(multibase.Base58BTC, trailing)
 	require.NoError(t, err)
 	_, err = Decode("did:key:" + enc)
-	assert.Error(t, err)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid public key length")
 
 	// Non-minimal varint: 0x1211 padded with a redundant zero group.
 	v := multicodecVarint(uint64(CodecMLDSA65))
@@ -173,5 +200,6 @@ func TestMLDSANonCanonicalRejected(t *testing.T) {
 	enc, err = multibase.Encode(multibase.Base58BTC, append(v, raw...))
 	require.NoError(t, err)
 	_, err = Decode("did:key:" + enc)
-	assert.Error(t, err)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "multicodec varint is not minimal")
 }

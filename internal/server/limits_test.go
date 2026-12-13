@@ -217,7 +217,7 @@ func TestServer_MaxOperationsPerDIDFromConfig(t *testing.T) {
 }
 
 // The edge limit does not cap the operation limit: a genesis whose canonical
-// encoding is exactly MaxOperationBytes, padded with whitespace past it, is
+// encoding is exactly MaxSubmittedOperationBytes, padded with whitespace past it, is
 // read whole and reaches the validator.
 func TestSubmit_MaxOperationWithPaddingReachesValidator(t *testing.T) {
 	require.GreaterOrEqual(t, maxBodyBytes, 2*did.MaxOperationBytes)
@@ -237,9 +237,9 @@ func TestSubmit_MaxOperationWithPaddingReachesValidator(t *testing.T) {
 		return op, raw
 	}
 	_, raw := build(0)
-	pad := did.MaxOperationBytes - len(raw)
+	pad := did.MaxSubmittedOperationBytes - len(raw)
 	op, raw := build(pad)
-	require.Len(t, raw, did.MaxOperationBytes)
+	require.Len(t, raw, did.MaxSubmittedOperationBytes)
 	id, err := did.DeriveFromGenesis(op)
 	require.NoError(t, err)
 

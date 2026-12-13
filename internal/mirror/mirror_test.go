@@ -673,8 +673,10 @@ func TestRunFollowsTheCentralRegistry(t *testing.T) {
 	require.Eventually(t, func() bool { return m.Applied() == 9 }, 5*time.Second, 10*time.Millisecond)
 }
 
-// A line of the largest size the registry can store (every byte of an
-// operation JSON-escapes to at most 4) is read by the export scanner.
+// A line much longer than the largest the registry can emit is read by the
+// export scanner. Operations are embedded in a line as JSON objects, so a line
+// is the operation's own encoding (at most did.MaxOperationBytes) plus a few
+// short fields; this test uses 4x that as a deliberately generous margin.
 func TestScannerAcceptsMaxOperationLine(t *testing.T) {
 	// seq 0 makes the mirror stop at that line, after it was read whole.
 	line := `{"seq":0,"pad":"` + strings.Repeat(`\"`, (4*did.MaxOperationBytes)/2-10) + `"}`
