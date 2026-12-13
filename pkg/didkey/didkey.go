@@ -218,7 +218,7 @@ func Encode(pub *ecdsa.PublicKey) (string, error) {
 	return k.DIDKey(), nil
 }
 
-// Decode decodes a did:key string. P-256 and secp256k1 are supported. Only
+// Decode decodes a did:key string. P-256, secp256k1, ML-DSA-65 and ML-DSA-87 are supported. Only
 // the canonical form is accepted (see DecodeMultibase), so one key has
 // exactly one did:key string and callers may compare keys as strings.
 func Decode(didKey string) (*PublicKey, error) {

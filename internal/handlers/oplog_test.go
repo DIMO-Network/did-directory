@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -75,7 +76,7 @@ func TestSubmit_OperationCapEnforced(t *testing.T) {
 	assert.Len(t, log, 4)
 }
 
-// R3-F2: an operation's stored (JSON) encoding is capped at 16 KiB, on a
+// R3-F2: an operation's stored (JSON) encoding is capped at 64 KiB, on a
 // genesis and on an update, so no log row can be large.
 func TestSubmit_OperationSizeCapped(t *testing.T) {
 	f := newFixture(t)
@@ -97,7 +98,7 @@ func TestSubmit_OperationSizeCapped(t *testing.T) {
 	require.NoError(t, err)
 	status, body := f.post("/"+id, raw)
 	assert.Equal(t, http.StatusRequestEntityTooLarge, status, string(body))
-	assert.Contains(t, string(body), "16384")
+	assert.Contains(t, string(body), strconv.Itoa(did.MaxOperationBytes))
 
 	o := f.ownedDID()
 	status, body = o.submit(f, plainUpdate(o, big))

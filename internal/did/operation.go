@@ -55,17 +55,34 @@ const (
 	// MaxVerificationMethods bounds verificationMethods.
 	MaxVerificationMethods = 32
 	// MaxDIDKeyBytes bounds each did:key string, rotation key or verification
-	// method. A did:key of either supported curve is 57 bytes.
+	// method. A classical did:key (P-256, secp256k1) is 57 bytes; ML-DSA-87
+	// is the longest at about 3.5 KB.
 	MaxDIDKeyBytes = didkey.MaxLength
+	// ClassicalDIDKeyBytes is the length above which a did:key counts as
+	// post-quantum when the keys are counted, before any is decoded.
+	ClassicalDIDKeyBytes = 128
+	// MaxPQVerificationMethods bounds the post-quantum verification methods
+	// of one operation, so a long key list cannot buy CPU before signatures.
+	MaxPQVerificationMethods = 4
 	// MaxOperationBytes bounds an operation's stored (JSON) encoding, so no
 	// log row is large and a whole log is at most MAX_OPERATIONS_PER_DID times
 	// this.
-	MaxOperationBytes = 16 << 10
+	MaxOperationBytes = 64 << 10
 )
 
 // ErrOperationTooLarge is wrapped by ValidateCreate's and ValidateUpdate's
 // error for an operation whose encoding exceeds MaxOperationBytes.
 var ErrOperationTooLarge = errors.New("operation too large")
+
+// ErrTooManyPQKeys is wrapped by ValidateCreate's and ValidateUpdate's error
+// for an operation with more than MaxPQVerificationMethods post-quantum
+// verification methods.
+var ErrTooManyPQKeys = errors.New("too many post-quantum verification methods")
+
+// ErrPQNotYetAccepted is wrapped by the error for an operation that carries a
+// post-quantum rotation key or verification method. The key types decode, but
+// no DID may hold one until the state machine rules for them exist.
+var ErrPQNotYetAccepted = errors.New("post-quantum keys are not accepted yet")
 
 // Service represents a DID service endpoint.
 type Service struct {
@@ -164,20 +181,28 @@ func validateState(op *Operation) error {
 		return err
 	}
 	for i, rk := range op.RotationKeys {
-		if _, err := dimocrypto.DecodeDIDKey(rk); err != nil {
+		k, err := dimocrypto.DecodeDIDKey(rk)
+		if err != nil {
 			return fmt.Errorf("invalid rotation key [%d]: %w", i, err)
+		}
+		if k.IsPostQuantum() {
+			return fmt.Errorf("rotation key [%d]: %w", i, ErrPQNotYetAccepted)
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(op.VerificationMethods)) {
-		if _, err := dimocrypto.DecodeDIDKey(op.VerificationMethods[id]); err != nil {
+		k, err := dimocrypto.DecodeDIDKey(op.VerificationMethods[id])
+		if err != nil {
 			return fmt.Errorf("invalid verification method %q: %w", id, err)
+		}
+		if k.IsPostQuantum() {
+			return fmt.Errorf("verification method %q: %w", id, ErrPQNotYetAccepted)
 		}
 	}
 	return nil
 }
 
-// validateLimits checks the key counts, the length of every did:key and the
-// operation's encoded size. It decodes nothing, so it runs first.
+// validateLimits checks the key counts (including the post-quantum budget,
+// by length), the length of every did:key and the operation's encoded size. It decodes nothing, so it runs first.
 func validateLimits(op *Operation) error {
 	if n := len(op.RotationKeys); n > MaxRotationKeys {
 		return fmt.Errorf("at most %d rotation keys, got %d", MaxRotationKeys, n)
@@ -190,10 +215,18 @@ func validateLimits(op *Operation) error {
 			return fmt.Errorf("rotation key [%d] is longer than %d bytes", i, MaxDIDKeyBytes)
 		}
 	}
+	pq := 0
 	for _, id := range slices.Sorted(maps.Keys(op.VerificationMethods)) {
-		if len(op.VerificationMethods[id]) > MaxDIDKeyBytes {
+		n := len(op.VerificationMethods[id])
+		if n > MaxDIDKeyBytes {
 			return fmt.Errorf("verification method %q is longer than %d bytes", id, MaxDIDKeyBytes)
 		}
+		if n > ClassicalDIDKeyBytes {
+			pq++
+		}
+	}
+	if pq > MaxPQVerificationMethods {
+		return fmt.Errorf("%w: at most %d, got %d", ErrTooManyPQKeys, MaxPQVerificationMethods, pq)
 	}
 	// The encoding the store keeps.
 	encoded, err := json.Marshal(op)
