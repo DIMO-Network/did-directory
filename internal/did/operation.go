@@ -312,8 +312,12 @@ func ValidateDeleteMarker(op, head *Operation) error {
 // Like ValidateDeleteMarker it applies only when the directory accepts a new
 // operation, never to stored history a mirror replays: resolution reads a
 // marker in any other shape as protected.
+//
+// head is not read: a transfer already needs a controlled head
+// (ValidateTransition), so the marker needs nothing of its own from it. The
+// parameter keeps ValidateDeleteMarker's signature, so callers run the two
+// marker rules the same way, nil for a genesis.
 func ValidateTransferMarker(op, head *Operation) error {
-	_ = head
 	marked := false
 	for id, s := range op.Services {
 		if id == control.PriorEraServiceID || s.Type == control.PriorEraServiceType {

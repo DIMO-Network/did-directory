@@ -254,3 +254,32 @@ func TestSubmitPriorEraMarkerRefusedOffTransfer(t *testing.T) {
 		})
 	}
 }
+
+// The genesis is checked too (checkCreate): a car created carrying the
+// prior-era marker is a 400 naming it, at submission only; a mirror replays
+// such a genesis, as it does any marker rule's, and resolution never reads it.
+func TestSubmitPriorEraMarkerRefusedOnGenesis(t *testing.T) {
+	for label, services := range map[string]map[string]did.Service{
+		"the marker":            {control.PriorEraServiceID: {Type: control.PriorEraServiceType, Endpoint: control.PriorEraErasable}},
+		"type under another id": {"x": {Type: control.PriorEraServiceType, Endpoint: control.PriorEraProtected}},
+	} {
+		t.Run(label, func(t *testing.T) {
+			f := newFixture(t)
+			k := newAppKey(t)
+			op := k.sign(t, &did.Operation{
+				Type: did.OpTypeCreate, RotationKeys: []string{k.did}, AlsoKnownAs: []string{},
+				Services: services, ControlCommitment: strPtr(commitmentFor(t, "did:dimo:owner", 0)),
+			})
+			d, err := did.DeriveFromGenesis(op)
+			require.NoError(t, err)
+
+			status, body := f.postOp("/"+d, op)
+			assert.Equal(t, http.StatusBadRequest, status, string(body))
+			assert.Contains(t, string(body), "invalid create operation")
+			assert.Contains(t, string(body), control.PriorEraServiceID)
+
+			_, err = NewValidator(f.st, 0).CheckReplay(context.Background(), d, op, time.Now())
+			require.NoError(t, err, "replay does not run the marker rules")
+		})
+	}
+}
