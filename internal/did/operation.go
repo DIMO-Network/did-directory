@@ -297,6 +297,38 @@ func (o *Operation) hardDeleteMarker() bool {
 	return ok && s.Type == control.DeleteServiceType && s.Endpoint == control.DeleteModeHard
 }
 
+// priorEraErasable reports whether op is a transfer carrying the prior-era
+// marker with endpoint erasable, read strictly: the marker is the only
+// service, its id, type and endpoint equal byte for byte. A transfer with no
+// marker, the protected marker, or a marker in any other shape replayed from
+// older history is protected.
+func (o *Operation) priorEraErasable() bool {
+	if o.Type != OpTypeTransfer || len(o.Services) != 1 {
+		return false
+	}
+	s, ok := o.Services[control.PriorEraServiceID]
+	return ok && s.Type == control.PriorEraServiceType && s.Endpoint == control.PriorEraErasable
+}
+
+// eraOpening is what opened a control era. A hard delete walks back through
+// the eras a revoke_since or an erasable transfer opened, and stops at the
+// genesis era or one a protected transfer opened.
+type eraOpening int
+
+const (
+	openedByGenesis eraOpening = iota
+	openedByRevokeSince
+	openedByProtectedTransfer
+	openedByErasableTransfer
+)
+
+// joinsHardDelete reports whether a hard delete that covers an era opened this
+// way also covers the era before it: the same controller held that one too
+// (revoke_since), or its controller consented at the sale (erasable transfer).
+func (o eraOpening) joinsHardDelete() bool {
+	return o == openedByRevokeSince || o == openedByErasableTransfer
+}
+
 // ValidateUpdate checks that an update operation is well-formed on its own,
 // including, for every type that carries state, that its keys decode. Use
 // ValidateTransition to check it against the current state.
@@ -448,12 +480,15 @@ func ValidateTransition(head *Operation, state *control.State, op *Operation, no
 // Operations are assumed to have been validated on submission.
 func ResolveControlState(didStr string, ops []Operation) *control.State {
 	state := &control.State{DID: didStr, Eras: []control.Era{}}
+	// opened[k] is what opened state.Eras[k]; the two grow together.
+	var opened []eraOpening
 	for i := range ops {
 		op := &ops[i]
 		switch op.Type {
 		case OpTypeCreate:
 			if op.IsGenesis() && op.ControlCommitment != nil {
 				state.Eras = append(state.Eras, control.Era{Number: 0, Commitment: *op.ControlCommitment})
+				opened = append(opened, openedByGenesis)
 			}
 		case OpTypeTransfer:
 			cur := state.Current()
@@ -470,6 +505,11 @@ func ResolveControlState(didStr string, ops []Operation) *control.State {
 				Start:      &at,
 				Commitment: *op.ControlCommitment,
 			})
+			if op.priorEraErasable() {
+				opened = append(opened, openedByErasableTransfer)
+			} else {
+				opened = append(opened, openedByProtectedTransfer)
+			}
 		case OpTypeRevokeSince:
 			cur := state.Current()
 			since, err1 := parseTimestamp(op.RevokeSince, "revokeSince")
@@ -489,6 +529,7 @@ func ResolveControlState(didStr string, ops []Operation) *control.State {
 				Commitment:  *op.ControlCommitment,
 				Revocations: slices.Clone(cur.Revocations),
 			})
+			opened = append(opened, openedByRevokeSince)
 		case OpTypeTombstone:
 			// Deactivation is terminal: close the final era so nothing reads as
 			// live, and mark the state so State.Current reports no controller.
@@ -499,13 +540,20 @@ func ResolveControlState(didStr string, ops []Operation) *control.State {
 					}
 				}
 				// A hard delete (control.DeleteModeHard) covers the era this
-				// tombstone closes and no other: the eras before it belong to
-				// earlier controllers, or to this one before a revoke_since, and
-				// the registry cannot tell which.
+				// tombstone closes and walks back from it: across a revoke_since,
+				// which keeps the controller, and across an erasable transfer,
+				// whose seller consented. It stops at the latest era a protected
+				// transfer opened, or at the genesis era, and the deleted history
+				// starts where that era does. The genesis era has no Start, so
+				// reaching it deletes the whole history: HardDeletedFrom stays nil.
 				if op.hardDeleteMarker() {
 					state.HardDeleted = true
-					if cur.Start != nil {
-						from := *cur.Start
+					k := len(state.Eras) - 1
+					for k > 0 && opened[k].joinsHardDelete() {
+						k--
+					}
+					if start := state.Eras[k].Start; start != nil {
+						from := *start
 						state.HardDeletedFrom = &from
 					}
 				}
