@@ -231,19 +231,20 @@ func TestControlStateVectorsResolve(t *testing.T) {
 // Every control-state log is a chain the directory would store: the genesis
 // derives the DID, each operation's prev is the CID of the one before it and
 // is signed by that one's custody key, and each is a legal successor of it at
-// its own effectiveAt. The prior-era marker's own submission rules, which
-// refuse the malformed markers and let a revoke_since drop the marker its
-// head carries, are not checked here.
+// its own effectiveAt; the prior-era marker rules run on each.
 func TestControlStateVectorsAreSignedChains(t *testing.T) {
 	cases := vectorCases(t)
 	raw, err := os.ReadFile("../../testdata/vectors/control-state.json")
 	require.NoError(t, err)
 	var f ControlStateVectorFile
 	require.NoError(t, json.Unmarshal(raw, &f))
-	// car-transfer-erasable-revoke-since drops the marker its head carries,
-	// which revoke_since's same-state rule refuses until the marker's
-	// submission rules let it.
-	dropsMarker := map[string]bool{"car-transfer-erasable-revoke-since": true}
+	// The malformed prior-era markers stay valid replay vectors (resolution
+	// reads them as protected) but submission refuses them.
+	malformed := map[string]bool{
+		"car-transfer-marker-wrong-type":  true,
+		"car-transfer-marker-not-alone":   true,
+		"car-transfer-marker-capitalized": true,
+	}
 
 	for _, c := range f.Cases {
 		t.Run(c.Name, func(t *testing.T) {
@@ -270,9 +271,12 @@ func TestControlStateVectorsAreSignedChains(t *testing.T) {
 				require.NoError(t, err, name)
 				require.NoError(t, ValidateUpdate(op), name)
 				require.NoError(t, ValidateDeleteMarker(op, head), name)
-				if !dropsMarker[name] {
-					require.NoError(t, ValidateTransition(head, ResolveControlState(c.DID, log), op, at), name)
+				if malformed[name] {
+					require.Error(t, ValidateTransferMarker(op, head), "%s: submission refuses it", name)
+				} else {
+					require.NoError(t, ValidateTransferMarker(op, head), name)
 				}
+				require.NoError(t, ValidateTransition(head, ResolveControlState(c.DID, log), op, at), name)
 				log = append(log, *op)
 			}
 		})

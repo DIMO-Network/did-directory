@@ -227,3 +227,30 @@ func TestReplayIgnoresMarkerRules(t *testing.T) {
 		assert.True(t, ok, "%v", err)
 	})
 }
+
+// The prior-era marker rides on a transfer alone: a car's plc_operation that
+// copies it forward, or carries its type under another id, is a 400 naming it.
+func TestSubmitPriorEraMarkerRefusedOffTransfer(t *testing.T) {
+	f := newFixture(t)
+	ck := newAppKey(t)
+	carOp, car := carGenesis(t, ck)
+	status, body := f.postOp("/"+car, carOp)
+	require.Equal(t, http.StatusOK, status, string(body))
+	head := cidOf(t, body)
+
+	for label, services := range map[string]map[string]did.Service{
+		"copied forward":        {control.PriorEraServiceID: {Type: control.PriorEraServiceType, Endpoint: control.PriorEraErasable}},
+		"type under another id": {"x": {Type: control.PriorEraServiceType, Endpoint: control.PriorEraProtected}},
+	} {
+		t.Run(label, func(t *testing.T) {
+			op := ck.sign(t, &did.Operation{
+				Type: did.OpTypeCreate, RotationKeys: []string{ck.did}, AlsoKnownAs: []string{},
+				Services: services, ControlCommitment: carOp.ControlCommitment, Prev: &head,
+			})
+			status, body := f.postOp("/"+car, op)
+			assert.Equal(t, http.StatusBadRequest, status, string(body))
+			assert.Contains(t, string(body), "invalid update operation")
+			assert.Contains(t, string(body), control.PriorEraServiceID)
+		})
+	}
+}

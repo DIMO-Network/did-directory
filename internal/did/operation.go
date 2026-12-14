@@ -286,6 +286,43 @@ func ValidateDeleteMarker(op, head *Operation) error {
 	return nil
 }
 
+// ValidateTransferMarker checks the prior-era marker (control.PriorEraServiceID)
+// on op. The marker is allowed only on a dimo_transfer, and only as its only
+// service, with endpoint protected or erasable; no other operation may use its
+// id or its type, and nothing may use the type under another id.
+//
+// Like ValidateDeleteMarker it applies only when the directory accepts a new
+// operation, never to stored history a mirror replays: resolution reads a
+// marker in any other shape as protected.
+func ValidateTransferMarker(op, head *Operation) error {
+	_ = head
+	marked := false
+	for id, s := range op.Services {
+		if id == control.PriorEraServiceID || s.Type == control.PriorEraServiceType {
+			marked = true
+			break
+		}
+	}
+	if !marked {
+		return nil
+	}
+	if op.Type != OpTypeTransfer {
+		return fmt.Errorf("service %q (type %q) records the seller's prior-era choice: it is allowed only on a %s",
+			control.PriorEraServiceID, control.PriorEraServiceType, OpTypeTransfer)
+	}
+	if len(op.Services) != 1 {
+		return fmt.Errorf("a %s with service %q carries no other service", OpTypeTransfer, control.PriorEraServiceID)
+	}
+	s, ok := op.Services[control.PriorEraServiceID]
+	if !ok || s.Type != control.PriorEraServiceType {
+		return fmt.Errorf("the prior-era marker is service %q of type %q", control.PriorEraServiceID, control.PriorEraServiceType)
+	}
+	if s.Endpoint != control.PriorEraProtected && s.Endpoint != control.PriorEraErasable {
+		return fmt.Errorf("service %q endpoint must be %q or %q", control.PriorEraServiceID, control.PriorEraProtected, control.PriorEraErasable)
+	}
+	return nil
+}
+
 // hardDeleteMarker reports whether op carries the hard delete marker exactly as
 // ValidateDeleteMarker accepts it: the only service, its id, type and endpoint
 // equal byte for byte. Whether the DID is controlled is the caller's to check.
@@ -624,6 +661,18 @@ func equalCommitment(a, b *string) bool {
 func sameStateExceptCustody(a, b *Operation) bool {
 	return maps.Equal(a.VerificationMethods, b.VerificationMethods) &&
 		slices.Equal(a.AlsoKnownAs, b.AlsoKnownAs) &&
-		maps.Equal(a.Services, b.Services) &&
+		maps.Equal(withoutPriorEra(a.Services), withoutPriorEra(b.Services)) &&
 		(a.ControlCommitment == nil) == (b.ControlCommitment == nil)
+}
+
+// withoutPriorEra returns services without the prior-era marker: a transfer
+// carries it, the operation after it must not, and neither is a change of
+// state. The input is not modified.
+func withoutPriorEra(services map[string]Service) map[string]Service {
+	if _, ok := services[control.PriorEraServiceID]; !ok {
+		return services
+	}
+	out := maps.Clone(services)
+	delete(out, control.PriorEraServiceID)
+	return out
 }
