@@ -45,6 +45,16 @@ func TestResolveControlState_HardDeleteWalk(t *testing.T) {
 			EffectiveAt:       ptr(at.Format(time.RFC3339)), Prev: ptr("cid"),
 		}
 	}
+	// A move re-commits the current era to another controller: it opens no
+	// era and changes no era's opening, so it neither joins the walk nor
+	// stops it.
+	move := func(at time.Time) Operation {
+		return Operation{
+			Type: OpTypeMove, Services: map[string]Service{},
+			ControlCommitment: ptr(testCommitment(t, "did:dimo:second-account", 1)),
+			EffectiveAt:       ptr(at.Format(time.RFC3339)), Prev: ptr("cid"),
+		}
+	}
 	// A row resolution skips (no commitment) opens no era, so it neither
 	// joins the walk nor stops it.
 	skippedErasable := func(at time.Time) Operation {
@@ -84,6 +94,15 @@ func TestResolveControlState_HardDeleteWalk(t *testing.T) {
 		{"genesis-transfer(protected)-revokeSince-transfer(erasable)-revokeSince-hard", []step{protected, revokeSince, erasable, revokeSince}, hard, 1},
 		{"a skipped row opens no era", []step{skippedErasable, protected}, hard, 1},
 
+		// A move changes nothing the walk reads.
+		{"genesis-move-hard", []step{move}, hard, 0},
+		{"genesis-transfer(erasable)-move-hard", []step{erasable, move}, hard, 0},
+		{"genesis-transfer(protected)-move-hard", []step{protected, move}, hard, 1},
+		{"genesis-move-transfer(protected)-hard", []step{move, protected}, hard, 1},
+		{"genesis-move-transfer(erasable)-hard", []step{move, erasable}, hard, 0},
+		{"genesis-revokeSince-move-hard", []step{revokeSince, move}, hard, 0},
+		{"genesis-transfer(protected)-move-transfer(erasable)-move-hard", []step{protected, move, erasable, move}, hard, 1},
+
 		// A malformed marker is a protected transfer.
 		{"marker of another type", []step{transfer(marker(control.PriorEraServiceID, "DimoPriorEra", control.PriorEraErasable))}, hard, 1},
 		{"marker type in lower case", []step{transfer(marker(control.PriorEraServiceID, "dimoprioreramode", control.PriorEraErasable))}, hard, 1},
@@ -100,6 +119,7 @@ func TestResolveControlState_HardDeleteWalk(t *testing.T) {
 		{"genesis-transfer(erasable)-soft", []step{erasable}, deleteMarker(control.DeleteModeSoft), -1},
 		{"genesis-transfer(erasable)-plain tombstone", []step{erasable}, map[string]Service{}, -1},
 		{"genesis-revokeSince-soft", []step{revokeSince}, deleteMarker(control.DeleteModeSoft), -1},
+		{"genesis-transfer(erasable)-move-soft", []step{erasable, move}, deleteMarker(control.DeleteModeSoft), -1},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

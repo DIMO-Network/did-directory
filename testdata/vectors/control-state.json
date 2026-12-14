@@ -455,6 +455,87 @@
         "hardDeleted": true,
         "hardDeletedFrom": "2026-06-01T00:00:00Z"
       }
+    },
+    {
+      "name": "genesis-move-hard",
+      "did": "did:dimo:kywzyh2cydvybgcx3pevq3hm",
+      "ops": [
+        "car-genesis-k1-custody",
+        "car-move",
+        "car-move-tombstone-hard"
+      ],
+      "state": {
+        "did": "did:dimo:kywzyh2cydvybgcx3pevq3hm",
+        "eras": [
+          {
+            "number": 0,
+            "start": null,
+            "end": "2026-12-08T12:00:00Z",
+            "controlCommitment": "sha256:bisxin1rCmVbgZdQwu4_3EQhlpgwy4z1UNft5xpoECE"
+          }
+        ],
+        "deactivated": true,
+        "hardDeleted": true
+      }
+    },
+    {
+      "name": "genesis-transfer-move-hard",
+      "did": "did:dimo:kywzyh2cydvybgcx3pevq3hm",
+      "ops": [
+        "car-genesis-k1-custody",
+        "car-transfer",
+        "car-transfer-move",
+        "car-transfer-move-tombstone-hard"
+      ],
+      "state": {
+        "did": "did:dimo:kywzyh2cydvybgcx3pevq3hm",
+        "eras": [
+          {
+            "number": 0,
+            "start": null,
+            "end": "2026-06-01T00:00:00Z",
+            "controlCommitment": "sha256:6zqyw2reGF7F3NOrc7CmHRgiONtDeo_ElvJlwHhwOD4"
+          },
+          {
+            "number": 1,
+            "start": "2026-06-01T00:00:00Z",
+            "end": "2026-12-08T12:00:00Z",
+            "controlCommitment": "sha256:0o5j53n25cZ8mKl0SvMEZ-bENCyDE_eknxtQ1GPEJu4"
+          }
+        ],
+        "deactivated": true,
+        "hardDeleted": true,
+        "hardDeletedFrom": "2026-06-01T00:00:00Z"
+      }
+    },
+    {
+      "name": "genesis-transfer-erasable-move-hard",
+      "did": "did:dimo:kywzyh2cydvybgcx3pevq3hm",
+      "ops": [
+        "car-genesis-k1-custody",
+        "car-transfer-erasable",
+        "car-transfer-erasable-move",
+        "car-transfer-erasable-move-tombstone-hard"
+      ],
+      "state": {
+        "did": "did:dimo:kywzyh2cydvybgcx3pevq3hm",
+        "eras": [
+          {
+            "number": 0,
+            "start": null,
+            "end": "2026-06-01T00:00:00Z",
+            "controlCommitment": "sha256:6zqyw2reGF7F3NOrc7CmHRgiONtDeo_ElvJlwHhwOD4"
+          },
+          {
+            "number": 1,
+            "start": "2026-06-01T00:00:00Z",
+            "end": "2026-12-08T12:00:00Z",
+            "controlCommitment": "sha256:0o5j53n25cZ8mKl0SvMEZ-bENCyDE_eknxtQ1GPEJu4"
+          }
+        ],
+        "deactivated": true,
+        "hardDeleted": true
+      }
     }
   ]
 }

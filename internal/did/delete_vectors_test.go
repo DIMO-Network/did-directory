@@ -153,7 +153,7 @@ func TestControlStateVectorsResolve(t *testing.T) {
 		assert.Equal(t, ResolveControlState(c.DID, ops), &c.State, c.Name)
 		byName[c.Name] = c
 	}
-	require.Len(t, byName, 14)
+	require.Len(t, byName, 17)
 
 	soft := byName["genesis-soft"].State
 	assert.True(t, soft.Deactivated)
@@ -203,6 +203,9 @@ func TestControlStateVectorsResolve(t *testing.T) {
 		"genesis-transfer-marker-wrong-type-hard":                    {2, 1, soldAt},
 		"genesis-transfer-marker-not-alone-hard":                     {2, 1, soldAt},
 		"genesis-transfer-marker-capitalized-hard":                   {2, 1, soldAt},
+		"genesis-move-hard":                                          {1, 0, time.Time{}},
+		"genesis-transfer-move-hard":                                 {2, 1, soldAt},
+		"genesis-transfer-erasable-move-hard":                        {2, 0, time.Time{}},
 	} {
 		c, ok := byName[name]
 		require.True(t, ok, name)
@@ -225,6 +228,26 @@ func TestControlStateVectorsResolve(t *testing.T) {
 		for n := range st.Eras {
 			assert.Equal(t, want.from >= 0 && n >= want.from, st.EraHardDeleted(uint64(n)), "%s era %d", name, n)
 		}
+	}
+
+	// A move replaces the commitment of the era it moves and nothing else:
+	// the era keeps its number and start, and the state is the one the same
+	// log without the move resolves to, with the moved commitment.
+	for name, c := range map[string]struct {
+		move, without string
+	}{
+		"genesis-move-hard":                   {"car-move", "genesis-hard"},
+		"genesis-transfer-move-hard":          {"car-transfer-move", "genesis-transfer-hard"},
+		"genesis-transfer-erasable-move-hard": {"car-transfer-erasable-move", "genesis-transfer-erasable-hard"},
+	} {
+		moved := byName[name].State
+		want := byName[c.without].State
+		require.Len(t, want.Eras, len(moved.Eras), name)
+		last := len(want.Eras) - 1
+		want.Eras = append([]control.Era(nil), want.Eras...)
+		want.Eras[last].Commitment = *vectorOp(cases[c.move]).ControlCommitment
+		// The deletes share effectiveAt, so the final era ends at the same time.
+		assert.Equal(t, want, moved, name)
 	}
 }
 
@@ -295,6 +318,9 @@ func TestControlStateVectorsAreSignedChains(t *testing.T) {
 		{"car-transfer-erasable-revoke-since-resale-erasable", "genesis-wallet-k1-signing-alias", 3, VectorCarResaleSalt, 0x60},
 		{"car-transfer-revoke-since", "genesis-wallet-r1-signing", 2, VectorCarBuyerRevokeSinceSalt, 0x80},
 		{"car-transfer-erasable-revoke-since", "genesis-wallet-r1-signing", 2, VectorCarBuyerRevokeSinceSalt, 0x80},
+		{"car-move", "genesis-wallet-k1-signing-alias", 0, VectorCarMoveSalt, 0xa0},
+		{"car-transfer-move", "genesis-wallet-k1-signing-alias", 1, VectorCarMoveSalt, 0xa0},
+		{"car-transfer-erasable-move", "genesis-wallet-k1-signing-alias", 1, VectorCarMoveSalt, 0xa0},
 	} {
 		op := vectorOp(cases[o.op])
 		require.NotNil(t, op.ControlCommitment, o.op)

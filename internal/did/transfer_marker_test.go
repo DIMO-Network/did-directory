@@ -55,7 +55,7 @@ func TestValidateTransferMarker(t *testing.T) {
 		"on a plc_operation":     {Type: OpTypeCreate, Services: marker(control.PriorEraProtected), Prev: ptr("cid")},
 		"on a revoke_since":      {Type: OpTypeRevokeSince, Services: marker(control.PriorEraErasable), Prev: ptr("cid")},
 		"on a tombstone":         tombstoneAt(time.Now().UTC(), marker(control.PriorEraErasable)),
-		"on a dimo_move":         {Type: "dimo_move", Services: marker(control.PriorEraErasable), Prev: ptr("cid")},
+		"on a dimo_move":         {Type: OpTypeMove, Services: marker(control.PriorEraErasable), Prev: ptr("cid")},
 		"type on a revoke_since": {Type: OpTypeRevokeSince, Services: priorEraMarker("x", control.PriorEraServiceType, "protected"), Prev: ptr("cid")},
 	}
 	for label, op := range bad {

@@ -38,6 +38,21 @@ const (
 	// and may rotate the custody keys at the same time; nothing else about the DID
 	// state may change.
 	OpTypeRevokeSince = "dimo_revoke_since"
+
+	// OpTypeMove hands the current era of a controlled DID to another
+	// controller of record without starting a new one: moving a car between
+	// two accounts of the same person keeps its whole history readable from
+	// the new account. Only the era's commitment changes; its number, start,
+	// end and revocation windows stay, and so does what opened it, so a later
+	// hard delete walks back exactly as it would have before the move.
+	//
+	// The head's custody key signs it, and it may rotate the custody keys to
+	// the new account's; nothing else about the DID state may change. The
+	// directory cannot tell that both accounts are the same person, as the
+	// commitment hides the controller: the new account's custody proof is the
+	// client's check. Openings of the replaced commitment stop verifying at
+	// once.
+	OpTypeMove = "dimo_move"
 )
 
 // MaxClockSkew bounds how far signed timestamps (effectiveAt, revokeSince) may
@@ -227,7 +242,7 @@ func validateStateShape(op *Operation) error {
 
 // ValidateAppProfile checks the app profile services of op (package app), the
 // directory's first service rules: the same on a create, a plc update, a
-// transfer and a revoke_since, and a controlled DID may carry none. A
+// transfer, a revoke_since and a move, and a controlled DID may carry none. A
 // tombstone carries no state and passes.
 //
 // It applies only when the directory accepts a new operation, never to stored
@@ -422,6 +437,20 @@ func ValidateUpdate(op *Operation) error {
 			return errors.New("revokeSince must be before effectiveAt")
 		}
 		return validateState(op)
+	case OpTypeMove:
+		if len(op.RotationKeys) == 0 {
+			return errors.New("dimo_move must set the new controller's rotation keys")
+		}
+		if op.ControlCommitment == nil {
+			return errors.New("dimo_move must set the new controlCommitment")
+		}
+		if op.RevokeSince != nil {
+			return errors.New("dimo_move must not set revokeSince")
+		}
+		if _, err := parseTimestamp(op.EffectiveAt, "effectiveAt"); err != nil {
+			return err
+		}
+		return validateState(op)
 	case OpTypeTombstone:
 		if op.RevokeSince != nil {
 			return errors.New("tombstone must not set revokeSince")
@@ -447,7 +476,7 @@ func ValidateTransition(head *Operation, state *control.State, op *Operation, no
 	switch op.Type {
 	case OpTypeCreate:
 		if !equalCommitment(head.ControlCommitment, op.ControlCommitment) {
-			return errors.New("controlCommitment can only change through dimo_transfer")
+			return errors.New("controlCommitment can only change through dimo_transfer, dimo_revoke_since or dimo_move")
 		}
 		return nil
 
@@ -486,6 +515,29 @@ func ValidateTransition(head *Operation, state *control.State, op *Operation, no
 		since, _ := parseTimestamp(op.RevokeSince, "revokeSince")
 		if cur.Start != nil && since.Before(*cur.Start) {
 			return fmt.Errorf("revokeSince must be within the current era (starts %s)", cur.Start.Format(time.RFC3339))
+		}
+		return nil
+
+	case OpTypeMove:
+		cur := state.Current()
+		if cur == nil || !head.IsControlled() {
+			return errors.New("dimo_move requires a controlled DID with a current era")
+		}
+		// Before the commitment is read: this also refuses a move that drops it.
+		if !sameStateExceptCustody(head, op) {
+			return errors.New("dimo_move may only rotate rotationKeys and re-commit control")
+		}
+		// The era's commitment is the one resolution replaces; the head's is the
+		// same one unless the store holds a row resolution skipped.
+		if *op.ControlCommitment == cur.Commitment || *op.ControlCommitment == *head.ControlCommitment {
+			return errors.New("dimo_move must set a different controlCommitment")
+		}
+		at, _ := parseTimestamp(op.EffectiveAt, "effectiveAt")
+		if err := withinSkew(at, now, "effectiveAt"); err != nil {
+			return err
+		}
+		if cur.Start != nil && !at.After(*cur.Start) {
+			return fmt.Errorf("effectiveAt must be after the current era start %s", cur.Start.Format(time.RFC3339))
 		}
 		return nil
 
@@ -567,6 +619,13 @@ func ResolveControlState(didStr string, ops []Operation) *control.State {
 				Revocations: slices.Clone(cur.Revocations),
 			})
 			opened = append(opened, openedByRevokeSince)
+		case OpTypeMove:
+			// The current era passes to another controller of record: its
+			// commitment is replaced and nothing else is. It opens no era, so
+			// what opened this one, which a hard delete walks by, stays.
+			if cur := state.Current(); cur != nil && op.ControlCommitment != nil {
+				cur.Commitment = *op.ControlCommitment
+			}
 		case OpTypeTombstone:
 			// Deactivation is terminal: close the final era so nothing reads as
 			// live, and mark the state so State.Current reports no controller.
@@ -657,7 +716,7 @@ func equalCommitment(a, b *string) bool {
 
 // sameStateExceptCustody reports whether two operations describe the same DID
 // state apart from the custody material — the rotation keys and the control
-// commitment — which dimo_revoke_since is allowed to replace.
+// commitment — which dimo_revoke_since and dimo_move are allowed to replace.
 func sameStateExceptCustody(a, b *Operation) bool {
 	return maps.Equal(a.VerificationMethods, b.VerificationMethods) &&
 		slices.Equal(a.AlsoKnownAs, b.AlsoKnownAs) &&

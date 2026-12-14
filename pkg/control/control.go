@@ -104,6 +104,11 @@ type Opening struct {
 
 // Era is one control interval of a controlled DID. Start is nil for the genesis
 // era (unbounded past); End is nil for the current era.
+//
+// Commitment is the era's latest commitment. A dimo_move replaces it inside
+// the era, handing the whole era to another controller of record without
+// changing its number, start, end or revocations; an opening of the replaced
+// commitment no longer verifies.
 type Era struct {
 	Number      uint64       `json:"number"`
 	Start       *time.Time   `json:"start"`
