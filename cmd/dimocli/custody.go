@@ -65,8 +65,13 @@ func custodyAcceptance(car, to string, era uint64) []byte {
 //
 // It is signed as v1 is. The commitment line is what lets the new controller
 // keep its own opening: the seller signs the commitment it was given, and the
-// proof shows it came from the holder of the new key. Era is the era the
-// commitment opens: the current one for a move, the next for a transfer.
+// proof shows it came from the holder of the new key.
+//
+// Which era the Era line names (design S1) follows from the kind, and is the
+// era the commitment opens: a move names the current era, the one it
+// re-commits and keeps; a transfer names the next era, current + 1, the one
+// the buyer's opening opens. Every implementation must sign that number: the
+// verifiers (verifyCustodyProofV2 here, the SDK's) refuse any other.
 func custodyAcceptanceV2(car, to string, era uint64, kind, commitment string) []byte {
 	return []byte(fmt.Sprintf("%s\nCar: %s\nTo: %s\nEra: %d\nKind: %s\nCommitment: %s",
 		custodyProofHeaderV2, car, to, era, kind, commitment))
@@ -87,7 +92,9 @@ func verifyCustodyProof(newKey, proof, car, to string, era uint64) error {
 }
 
 // verifyCustodyProofV2 checks that proof is newKey's acceptance v2 of car
-// going to to at era, by kind, under commitment.
+// going to to at era, by kind, under commitment. The caller passes the era
+// the kind names (custodyAcceptanceV2): the current era for a move, the next
+// for a transfer.
 func verifyCustodyProofV2(newKey, proof, car, to string, era uint64, kind, commitment string) error {
 	if proof == "" {
 		return errors.New("no custody proof: the new controller's acceptance v2, signed with the new custody key (dimocli custody-proof --commitment or --opening-file makes it)")
