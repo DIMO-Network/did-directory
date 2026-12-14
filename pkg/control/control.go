@@ -188,6 +188,11 @@ func (s *State) HardDeletedEra() *Era {
 // hard-deleted and either HardDeletedFrom is nil (the whole history) or era n
 // has a start that is not before HardDeletedFrom. The genesis era, open at
 // the front, is deleted only with the whole history.
+//
+// On a hard-deleted DID an era the state does not hold is refused too,
+// whatever HardDeletedFrom says: nothing can show it lies before the deleted
+// history, so the answer fails safe. dq's era checker keeps a copy of this
+// rule, branch for branch.
 func (s *State) EraHardDeleted(n uint64) bool {
 	if s == nil || !s.HardDeleted {
 		return false
@@ -200,7 +205,7 @@ func (s *State) EraHardDeleted(n uint64) bool {
 			return e.Start != nil && !e.Start.Before(*s.HardDeletedFrom)
 		}
 	}
-	return false
+	return true
 }
 
 // Current returns the current era, or nil if the DID is not controlled or has
