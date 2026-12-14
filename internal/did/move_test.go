@@ -342,6 +342,22 @@ func TestResolveControlState_Move(t *testing.T) {
 		require.Len(t, st.Eras, 1)
 		assert.Equal(t, c0, st.Eras[0].Commitment)
 	})
+	// As a transfer or a revoke_since whose timestamps do not parse is
+	// skipped, so is a move: the SDK's erasOf reads the same rows the same way.
+	t.Run("without a parsable effectiveAt", func(t *testing.T) {
+		for label, at := range map[string]*string{
+			"absent":          nil,
+			"empty":           ptr(""),
+			"not RFC 3339":    ptr("2026-07-01 00:00:00"),
+			"a date, no time": ptr("2026-07-01"),
+		} {
+			move := moveAfter(t, genesis, "did:dimo:second-account", 0, moved)
+			move.EffectiveAt = at
+			st := ResolveControlState("did:dimo:car", []Operation{*genesis, *move})
+			require.Len(t, st.Eras, 1, label)
+			assert.Equal(t, c0, st.Eras[0].Commitment, label)
+		}
+	})
 	t.Run("on an uncontrolled DID", func(t *testing.T) {
 		key, k := generateTestKey(t)
 		person := &Operation{Type: OpTypeCreate, RotationKeys: []string{k}, VerificationMethods: map[string]string{"signing": k}}

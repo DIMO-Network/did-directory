@@ -649,10 +649,14 @@ func ResolveControlState(didStr string, ops []Operation) *control.State {
 		case OpTypeMove:
 			// The current era passes to another controller of record: its
 			// commitment is replaced and nothing else is. It opens no era, so
-			// what opened this one, which a hard delete walks by, stays.
-			if cur := state.Current(); cur != nil && op.ControlCommitment != nil {
-				cur.Commitment = *op.ControlCommitment
+			// what opened this one, which a hard delete walks by, stays. The
+			// time is not used, but a row whose effectiveAt does not parse is
+			// skipped, as a transfer's or a revoke_since's is.
+			cur := state.Current()
+			if _, err := parseTimestamp(op.EffectiveAt, "effectiveAt"); cur == nil || err != nil || op.ControlCommitment == nil {
+				continue
 			}
+			cur.Commitment = *op.ControlCommitment
 		case OpTypeTombstone:
 			// Deactivation is terminal: close the final era so nothing reads as
 			// live, and mark the state so State.Current reports no controller.
