@@ -202,6 +202,51 @@ func TestValidateTransition_MoveAfterErasableTransfer(t *testing.T) {
 	assert.Contains(t, err.Error(), control.PriorEraServiceID)
 }
 
+// A move's commitment must be one no operation in the car's log has carried:
+// an era's earlier commitment would let an opening its old holder kept verify
+// again, and another era's is never the era's. Only moves are checked.
+func TestValidateMoveCommitment(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	genesis := controlledGenesis(t)
+	c0 := *genesis.ControlCommitment
+	first := moveAfter(t, genesis, "did:dimo:second-account", 0, now.Add(-time.Hour))
+	c1 := *first.ControlCommitment
+	transfer := Operation{
+		Type: OpTypeTransfer, AlsoKnownAs: []string{}, Services: map[string]Service{},
+		ControlCommitment: ptr(testCommitment(t, "did:dimo:buyer", 1)),
+		EffectiveAt:       ptr(now.Add(-30 * time.Minute).Format(time.RFC3339)), Prev: ptr("cid"),
+	}
+	log := []Operation{*genesis, *first, transfer}
+
+	fresh := moveAfter(t, &transfer, "did:dimo:buyer-second-account", 1, now)
+	require.NoError(t, ValidateMoveCommitment(log, fresh))
+
+	for label, c := range map[string]string{
+		"the genesis commitment":           c0,
+		"a commitment an earlier move set": c1,
+		"the current era's own commitment": *transfer.ControlCommitment,
+	} {
+		t.Run(label, func(t *testing.T) {
+			op := *fresh
+			op.ControlCommitment = ptr(c)
+			err := ValidateMoveCommitment(log, &op)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "already held")
+		})
+	}
+
+	t.Run("other operation types are not its to check", func(t *testing.T) {
+		op := transfer
+		op.ControlCommitment = ptr(c0)
+		require.NoError(t, ValidateMoveCommitment(log, &op))
+	})
+	t.Run("a move without a commitment is ValidateUpdate's to refuse", func(t *testing.T) {
+		op := *fresh
+		op.ControlCommitment = nil
+		require.NoError(t, ValidateMoveCommitment(log, &op))
+	})
+}
+
 // A move replaces the current era's commitment and nothing else: no era is
 // added, and the number, start, end and revocation windows stay.
 func TestResolveControlState_Move(t *testing.T) {

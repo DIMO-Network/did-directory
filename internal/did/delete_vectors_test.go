@@ -300,6 +300,7 @@ func TestControlStateVectorsAreSignedChains(t *testing.T) {
 					require.NoError(t, ValidateTransferMarker(op, head), name)
 				}
 				require.NoError(t, ValidateTransition(head, ResolveControlState(c.DID, log), op, at), name)
+				require.NoError(t, ValidateMoveCommitment(log, op), name)
 				log = append(log, *op)
 			}
 		})
@@ -333,4 +334,43 @@ func TestControlStateVectorsAreSignedChains(t *testing.T) {
 			assert.Equal(t, o.first+byte(i), b, o.op)
 		}
 	}
+}
+
+// car-move-back-to-genesis-commitment is a move the directory refuses: after
+// car-move, the key it handed custody to moves the car back to the genesis
+// commitment, which is public in the log and opened by the owner's genesis
+// opening. Every rule that sees only the era and the head passes it; the
+// whole log refuses it (ValidateMoveCommitment). It is a did-ops vector only:
+// control-state cases are chains the directory stores.
+func TestMoveBackVectorIsRefused(t *testing.T) {
+	cases := vectorCases(t)
+	genesis := vectorOp(cases["car-genesis-k1-custody"])
+	moved := vectorOp(cases["car-move"])
+	v, ok := cases["car-move-back-to-genesis-commitment"]
+	require.True(t, ok)
+	op := vectorOp(v)
+
+	movedCID, err := ComputeCID(moved)
+	require.NoError(t, err)
+	require.NotNil(t, op.Prev)
+	assert.Equal(t, movedCID, *op.Prev, "prev is car-move")
+	require.NoError(t, VerifyOperationSignature(op, moved.RotationKeys), "signed by the key car-move handed custody to")
+	assert.Equal(t, OpTypeMove, op.Type)
+	require.NotNil(t, op.ControlCommitment)
+	assert.Equal(t, *genesis.ControlCommitment, *op.ControlCommitment, "the genesis commitment, byte for byte")
+	require.NoError(t, control.Verify(*op.ControlCommitment, control.Opening{
+		Controller: cases["genesis-wallet-only"].DID, Era: 0, Salt: VectorCarSalt,
+	}), "the owner's genesis opening opens it")
+
+	at, err := time.Parse(time.RFC3339, *op.EffectiveAt)
+	require.NoError(t, err)
+	log := []Operation{*genesis, *moved}
+	require.NoError(t, ValidateUpdate(op))
+	require.NoError(t, ValidateDeleteMarker(op, moved))
+	require.NoError(t, ValidateTransferMarker(op, moved))
+	require.NoError(t, ValidateTransition(moved, ResolveControlState(v.DID, log), op, at),
+		"the era and the head alone do not refuse it")
+	err = ValidateMoveCommitment(log, op)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "already held")
 }

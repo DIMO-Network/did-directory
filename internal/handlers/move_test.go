@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"testing"
@@ -143,4 +144,62 @@ func TestSubmitMoveAfterErasableTransfer(t *testing.T) {
 	st = controlOf(t, f, car)
 	assert.True(t, st.HardDeleted)
 	assert.Nil(t, st.HardDeletedFrom, "the walk crossed the erasable sale: the whole history")
+}
+
+// A move never commits a commitment the car's log has held: not the era's
+// own earlier ones, which a move back would make verify again for an old
+// opening its holder still keeps, and not another era's. Submission and
+// replay both refuse it; a fresh commitment for the same account is fine.
+func TestSubmitMoveRefusesACommitmentTheLogHeld(t *testing.T) {
+	f := newFixture(t)
+	seller, first, second, third := newAppKey(t), newAppKey(t), newAppKey(t), newAppKey(t)
+	carOp, car := carGenesis(t, seller)
+	status, body := f.postOp("/"+car, carOp)
+	require.Equal(t, http.StatusOK, status, string(body))
+	head := cidOf(t, body)
+	none := map[string]did.Service{}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// The seller sells to the buyer's first account: era 1, commitment c1.
+	soldAt := now.Add(-2 * time.Minute).Format(time.RFC3339)
+	c1 := commitmentFor(t, "did:dimo:buyer", 1)
+	status, body = f.postOp("/"+car, seller.sign(t, &did.Operation{
+		Type: did.OpTypeTransfer, RotationKeys: []string{first.did}, AlsoKnownAs: []string{}, Services: none,
+		ControlCommitment: &c1, EffectiveAt: &soldAt, Prev: &head,
+	}))
+	require.Equal(t, http.StatusOK, status, string(body))
+	head = cidOf(t, body)
+
+	// The buyer moves the car to its second account: era 1 now holds c2.
+	c2 := commitmentFor(t, "did:dimo:buyer-second", 1)
+	status, body = f.postOp("/"+car, move(t, first, head, second.did, c2, now.Add(-time.Minute), none))
+	require.Equal(t, http.StatusOK, status, string(body))
+	head = cidOf(t, body)
+
+	refused := map[string]string{
+		"the era's earlier commitment (a move back to the first account's opening)": c1,
+		"another era's commitment (the seller's genesis one)":                       *carOp.ControlCommitment,
+	}
+	for label, c := range refused {
+		t.Run(label, func(t *testing.T) {
+			op := move(t, second, head, third.did, c, now, none)
+			status, body := f.postOp("/"+car, op)
+			assert.Equal(t, http.StatusBadRequest, status, string(body))
+			assert.Contains(t, string(body), "invalid transition")
+			assert.Contains(t, string(body), "already held")
+
+			// A mirror holds stored history to the same rule.
+			_, err := NewValidator(f.st, 0).CheckReplay(context.Background(), car, op, now)
+			rej, ok := IsRejection(err)
+			require.True(t, ok, "%v", err)
+			assert.Equal(t, http.StatusBadRequest, rej.Status)
+		})
+	}
+	assert.Equal(t, c2, controlOf(t, f, car).Eras[1].Commitment, "nothing refused landed")
+
+	// A fresh commitment for the first account moves the car back.
+	back := commitmentFor(t, "did:dimo:buyer", 1)
+	status, body = f.postOp("/"+car, move(t, second, head, first.did, back, now, none))
+	require.Equal(t, http.StatusOK, status, string(body))
+	assert.Equal(t, back, controlOf(t, f, car).Eras[1].Commitment)
 }

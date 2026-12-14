@@ -50,8 +50,11 @@ const (
 	// the new account's; nothing else about the DID state may change. The
 	// directory cannot tell that both accounts are the same person, as the
 	// commitment hides the controller: the new account's custody proof is the
-	// client's check. Openings of the replaced commitment stop verifying at
-	// once.
+	// client's check. An opening of the replaced commitment stops verifying
+	// as soon as a reader has this operation, and never verifies again: no
+	// later move may commit to a commitment the log has held
+	// (ValidateMoveCommitment). Readers that cache control state, such as the
+	// org host (30 s), see it on their next read.
 	OpTypeMove = "dimo_move"
 )
 
@@ -563,6 +566,30 @@ func ValidateTransition(head *Operation, state *control.State, op *Operation, no
 	default:
 		return fmt.Errorf("unknown operation type %q", op.Type)
 	}
+}
+
+// ValidateMoveCommitment checks a dimo_move against log, the DID's whole
+// operation log oldest first: its controlCommitment must be one no operation
+// in the log has carried. ValidateTransition sees only the current era and the
+// head, and a move may replace an era's commitment more than once, so without
+// this a move back to an era's earlier commitment would make an opening its
+// old holder still keeps verify again, with no acceptance signed for it, and
+// revive the grants rooted in that opening. Another era's commitment is
+// refused too: the log never needs it again. Other operation types, and a
+// move without a commitment (ValidateUpdate's to refuse), pass.
+//
+// Submission and replay both run it: the rule shipped with dimo_move, so
+// no stored history breaks it.
+func ValidateMoveCommitment(log []Operation, op *Operation) error {
+	if op.Type != OpTypeMove || op.ControlCommitment == nil {
+		return nil
+	}
+	for i := range log {
+		if c := log[i].ControlCommitment; c != nil && *c == *op.ControlCommitment {
+			return errors.New("dimo_move must set a controlCommitment the DID has never held: this one was already held, and an opening of it would verify again")
+		}
+	}
+	return nil
 }
 
 // ResolveControlState derives the control era history from an operation log.

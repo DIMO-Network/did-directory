@@ -238,6 +238,10 @@ func (v *Validator) checkUpdate(ctx context.Context, didStr string, op *did.Oper
 	if err := did.ValidateTransition(&current.Operation, state, op, now); err != nil {
 		return nil, reject(fiber.StatusBadRequest, fmt.Sprintf("invalid transition: %v", err))
 	}
+	// A move's commitment is held to the whole log, not only the era's.
+	if err := did.ValidateMoveCommitment(ops, op); err != nil {
+		return nil, reject(fiber.StatusBadRequest, fmt.Sprintf("invalid transition: %v", err))
+	}
 
 	cid, err := did.ComputeCID(op)
 	if err != nil {

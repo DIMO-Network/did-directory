@@ -62,12 +62,13 @@ const VectorCarBuyerRevokeSinceSalt = "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydn
 // and car-transfer-erasable-move.
 const VectorCarMoveSalt = "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8"
 
-// The car vectors' timestamps: the sale; the moves; the compromise window a
-// revoke_since records and the rotation that ends it; the buyer's resale;
-// and the deletions.
+// The car vectors' timestamps: the sale; the moves, and the refused move
+// back; the compromise window a revoke_since records and the rotation that
+// ends it; the buyer's resale; and the deletions.
 const (
 	vectorCarSoldAt      = "2026-06-01T00:00:00Z"
 	vectorCarMovedAt     = "2026-07-01T00:00:00Z"
+	vectorCarMovedBackAt = "2026-08-01T00:00:00Z"
 	vectorCarRevokeSince = "2026-09-01T00:00:00Z"
 	vectorCarRotatedAt   = "2026-09-02T00:00:00Z"
 	vectorCarResoldAt    = "2026-10-01T00:00:00Z"
@@ -521,7 +522,11 @@ func GenerateVectors() (VectorFile, error) {
 		{"car-transfer-erasable-move", carMove("car-transfer-erasable", 1)},
 	}
 	// Signed by the key the moves handed custody to: the hard deletes after
-	// them.
+	// them, and a move back after car-move to the genesis commitment, handing
+	// custody back to the genesis custody key. The directory refuses that
+	// one (ValidateMoveCommitment): the log already held the commitment, and
+	// the owner's genesis opening would verify again. It is in no
+	// control-state case, as those are chains the directory stores.
 	movedSteps := []struct {
 		name string
 		op   func() *Operation
@@ -529,6 +534,16 @@ func GenerateVectors() (VectorFile, error) {
 		{"car-move-tombstone-hard", carTombstone("car-move", marker(control.DeleteModeHard))},
 		{"car-transfer-move-tombstone-hard", carTombstone("car-transfer-move", marker(control.DeleteModeHard))},
 		{"car-transfer-erasable-move-tombstone-hard", carTombstone("car-transfer-erasable-move", marker(control.DeleteModeHard))},
+		{"car-move-back-to-genesis-commitment", func() *Operation {
+			commitment, err := control.Commit(control.Opening{Controller: dids["genesis-wallet-only"], Era: 0, Salt: VectorCarSalt})
+			if err != nil {
+				carErr = fmt.Errorf("car move back commitment: %w", err)
+			}
+			at := vectorCarMovedBackAt
+			return &Operation{Type: OpTypeMove, RotationKeys: []string{custodyDID},
+				VerificationMethods: map[string]string{}, AlsoKnownAs: []string{}, Services: noServices(),
+				ControlCommitment: &commitment, EffectiveAt: &at, Prev: prev("car-move")}
+		}},
 	}
 	run := func(list []struct {
 		name string

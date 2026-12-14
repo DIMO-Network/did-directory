@@ -108,7 +108,8 @@ type Opening struct {
 // Commitment is the era's latest commitment. A dimo_move replaces it inside
 // the era, handing the whole era to another controller of record without
 // changing its number, start, end or revocations; an opening of the replaced
-// commitment no longer verifies.
+// commitment no longer verifies, and never will again, as the directory
+// refuses a move to any commitment the DID's log has held.
 type Era struct {
 	Number      uint64       `json:"number"`
 	Start       *time.Time   `json:"start"`
