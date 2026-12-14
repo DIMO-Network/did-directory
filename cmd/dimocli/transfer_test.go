@@ -343,16 +343,61 @@ func TestTransfer_ErasableWritesMarker(t *testing.T) {
 		control.PriorEraServiceID: {Type: control.PriorEraServiceType, Endpoint: control.PriorEraErasable},
 	}, op.Services)
 	directoryAccepts(t, head, era, op)
+}
 
-	// The directory takes the marker only alone on a transfer, so a car
-	// carrying another service stops before anything is signed.
+// P2: a transfer stops copying the car's services. The directory takes the
+// marker only alone on a transfer, so any other service the car carries is
+// dropped, and one line on stdout names what was.
+func TestTransfer_DropsOtherServices(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cur, err := newFileSignerNew()
+	require.NoError(t, err)
+	_, commitment, err := newCommitment("did:dimo:fleet", 0, false)
+	require.NoError(t, err)
+	head := did.Operation{Type: did.OpTypeCreate, RotationKeys: []string{cur.DIDKey()}, AlsoKnownAs: []string{},
+		Services: map[string]did.Service{
+			"other": {Type: "Other", Endpoint: "https://example.com"},
+			"zeta":  {Type: "Zeta", Endpoint: "https://zeta.example.com"},
+		}, ControlCommitment: &commitment}
+	era := control.Era{Number: 0, Commitment: commitment}
+
+	for _, erasable := range []bool{false, true} {
+		require.NoError(t, SaveKey(carDID, cur.key))
+		c, ops := carDirectoryAt(t, head, era)
+		args := sale("", "")
+		args.Erasable = erasable
+		var out bytes.Buffer
+		require.NoError(t, executeTransfer(context.Background(), c, &turnkeyFlags{}, args, &out))
+		require.Len(t, *ops, 1)
+		op := (*ops)[0]
+		mode := control.PriorEraProtected
+		if erasable {
+			mode = control.PriorEraErasable
+		}
+		assert.Equal(t, map[string]did.Service{
+			control.PriorEraServiceID: {Type: control.PriorEraServiceType, Endpoint: mode},
+		}, op.Services, "only the marker")
+		directoryAccepts(t, head, era, op)
+
+		var notes []string
+		for _, line := range strings.Split(out.String(), "\n") {
+			if strings.Contains(line, "other") {
+				notes = append(notes, line)
+			}
+		}
+		require.Len(t, notes, 1, "one line names the dropped services: %s", out.String())
+		assert.Contains(t, notes[0], `"other"`)
+		assert.Contains(t, notes[0], `"zeta"`)
+		assert.Contains(t, notes[0], "dropped")
+	}
+
+	// A car with no other service gets no note.
 	require.NoError(t, SaveKey(carDID, cur.key))
-	head.Services = map[string]did.Service{"other": {Type: "Other", Endpoint: "https://example.com"}}
-	c, ops = carDirectoryAt(t, head, era)
-	err = executeTransfer(context.Background(), c, &turnkeyFlags{}, args, &bytes.Buffer{})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), `"other"`)
-	assert.Empty(t, *ops)
+	head.Services = map[string]did.Service{}
+	c, _ := carDirectoryAt(t, head, era)
+	var out bytes.Buffer
+	require.NoError(t, executeTransfer(context.Background(), c, &turnkeyFlags{}, sale("", ""), &out))
+	assert.NotContains(t, out.String(), "dropped")
 }
 
 // S1/S4: the buyer makes its own opening and sends its commitment with an

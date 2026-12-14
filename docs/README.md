@@ -75,7 +75,7 @@ A car changes hands in three ways. Each is one directory operation, signed by th
 | **Sale, protected** (the default) | `dimo_transfer` with `dimo_prior_era: protected` | a new one for the buyer | reading its own eras | only the buyer's eras |
 | **Sale, erasable** | `dimo_transfer` with `dimo_prior_era: erasable` | a new one for the buyer | reading its own eras until a delete erases them | the seller's eras too, back to the first era a protected sale or the genesis opened |
 
-The seller's choice is the marker service `"dimo_prior_era": {"type": "DimoPriorEraMode", "endpoint": "protected" | "erasable"}`. The directory takes it only on a `dimo_transfer`, as its only service; no marker reads as protected. `dimocli transfer` always writes it, protected unless `--erasable` ("Let the new owner delete your data from before the sale?"), and `rotate`, `revoke-since` and `move` drop a marker the head carries.
+The seller's choice is the marker service `"dimo_prior_era": {"type": "DimoPriorEraMode", "endpoint": "protected" | "erasable"}`. The directory takes it only on a `dimo_transfer`, as its only service; no marker reads as protected. `dimocli transfer` always writes it, protected unless `--erasable` ("Let the new owner delete your data from before the sale?"), copies none of the car's other services (it names any it dropped in one line), and `rotate`, `revoke-since` and `move` drop a marker the head carries.
 
 The new side accepts with its custody key. `dimocli custody-proof --car <car> --to <them> --key-file <file> [--generate]` signs one of two texts, each line joined by `\n`, as a base64url r||s signature over the SHA-256 of the UTF-8 bytes:
 

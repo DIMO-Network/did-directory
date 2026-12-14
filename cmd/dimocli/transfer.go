@@ -134,10 +134,7 @@ func executeTransfer(ctx context.Context, c *client.Client, tk *turnkeyFlags, a 
 	if err != nil {
 		return fmt.Errorf("getting latest state: %w", err)
 	}
-	services, err := transferServices(currentOp.Services, a.Erasable)
-	if err != nil {
-		return err
-	}
+	services, dropped := transferServices(currentOp.Services, a.Erasable)
 
 	custodySigner, err := resolveSigner(ctx, tk, a.Car, currentOp, purposeTransfer)
 	if err != nil {
@@ -192,25 +189,24 @@ func executeTransfer(ctx context.Context, c *client.Client, tk *turnkeyFlags, a 
 	if a.Commitment != "" {
 		held = "The new controller holds the opening; none was stored here.\n"
 	}
+	if len(dropped) > 0 {
+		held += fmt.Sprintf("Services dropped: %q (a transfer carries only the prior-era marker)\n", dropped)
+	}
 	_, err = fmt.Fprintf(out, "Control transferred: %s\nNew era: %d (effective %s)\nPrior eras: %s\n%sCID: %s\n",
 		resp.DID, nextEra, effectiveAt, services[control.PriorEraServiceID].Endpoint, held, resp.CID)
 	return err
 }
 
-// transferServices is what a transfer writes: the head's services without a
-// prior-era marker an earlier sale left, plus this sale's marker, protected
-// or erasable (design P2), written explicitly either way. The directory takes
-// the marker only as a transfer's sole service, so a head carrying any other
-// service is refused here, before anything is signed.
-func transferServices(head map[string]did.Service, erasable bool) (map[string]did.Service, error) {
-	services := withoutPriorEra(head)
-	if len(services) > 0 {
-		return nil, fmt.Errorf("the car carries services %q: a transfer's only service is the prior-era marker %q, so remove them first",
-			slices.Sorted(maps.Keys(services)), control.PriorEraServiceID)
-	}
+// transferServices is what a transfer writes: the seller's prior-era choice
+// as its only service, protected unless erasable (design P2). A transfer
+// stops copying the head's services, as the directory takes the marker only
+// alone on a transfer; dropped names, sorted, the ones the head carried
+// besides a marker, which the caller reports.
+func transferServices(head map[string]did.Service, erasable bool) (map[string]did.Service, []string) {
+	dropped := slices.Sorted(maps.Keys(withoutPriorEra(head)))
 	mode := control.PriorEraProtected
 	if erasable {
 		mode = control.PriorEraErasable
 	}
-	return map[string]did.Service{control.PriorEraServiceID: {Type: control.PriorEraServiceType, Endpoint: mode}}, nil
+	return map[string]did.Service{control.PriorEraServiceID: {Type: control.PriorEraServiceType, Endpoint: mode}}, dropped
 }
